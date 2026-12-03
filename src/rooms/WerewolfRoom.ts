@@ -11,6 +11,7 @@ import {
 } from "../accounts.js";
 import { enterRoom, leaveRoom } from "../presence.js";
 import { Abandon, holdSeat, holdSpectator } from "./abandoned.js";
+import { ANIM, ANIM_SECONDS, Animator } from "./animator.js";
 import { emojiAllowed } from "./tableTalk.js";
 import { Throws } from "../throws.js";
 import { isChatMuted } from "./moderate.js";
@@ -40,7 +41,7 @@ const EXTRA = [
   "vampire", "chupacabra", "sectarian", "arsonist", "necromancer", "bandit", "cannibal",
 ] as const;
 /** Room settings added since the state filled up: they share one field too (state.extraOptions). */
-const OPTIONS = ["talkingShepherd", "talkingRabbit", "noLivingChat", "actorPicks", "catHouseHidden"] as const;
+const OPTIONS = ["talkingShepherd", "talkingRabbit", "noLivingChat", "actorPicks", "catHouseHidden", "animator"] as const;
 const SPECIALS = [...CLASSIC, ...EXTRA] as const;
 type Special = (typeof SPECIALS)[number];
 type Role = "werewolf" | "villager" | Special;
@@ -49,6 +50,8 @@ type Meta = {
   spectators: number;
   phase: string; day: number;
 };
+/** What the animator does (mic, mics, seconds, floor, next, vote, out, shot), and the players by day (hand, pass, pick, confirm, replace). */
+type AnimMessage = { do?: string; targetId?: string; on?: boolean; seconds?: number };
 type JoinOptions = { name?: string; playerId?: string; spectator?: boolean; idToken?: string; admin?: boolean };
 type VoteRecord = {
   day: number; excluded: string | null; ballots: Record<string, string>; mayorId: string;
@@ -62,7 +65,7 @@ type DeathCause =
   | "love" | "dragon" | "barbe" | "barbe_fail" | "dictator" | "dictator_fail" | "joker" | "knight"
   | "cat" | "mirror" | "priest" | "priest_fail" | "alchemist" | "alien" | "alien_fail" | "bomb" | "guitarist" | "killer"
   | "banned" | "junior" | "bloodymary" | "wounds" | "gunner"
-  | "chupacabra" | "fire" | "bandit" | "cannibal" | "necromancer";
+  | "chupacabra" | "fire" | "bandit" | "cannibal" | "necromancer" | "animator";
 /** Loners play for themselves: each kind is a side of its own (two of a kind, after a doubler's copy, share it). */
 type Loner =
   | "whitewolf" | "alien" | "bomber" | "piper" | "guitarist" | "killer"
@@ -135,6 +138,14 @@ const STEALABLE: readonly Role[] = [
   "leprechaun", "lookout", "spiritseer", "insomniac", "loudmouth", "fortuneteller", "medium", "bloodymary", "beholder", "count",
   "actor", "troublemaker", "flowerchild", "gunner",
 ];
+/** The side a bloody mary strikes back at, by how she died (a power's death: its player's side). */
+const MARY_FOES: Partial<Record<DeathCause, Team>> = {
+  wolves: "wolves", junior: "wolves", vote: "village", whitewolf: "whitewolf", alien: "alien", bomb: "bomber",
+  guitarist: "guitarist", killer: "killer", chupacabra: "chupacabra", fire: "arsonist", bandit: "bandit",
+  cannibal: "cannibal", necromancer: "necromancer",
+};
+const POWER_DEATHS = new Set<DeathCause>(["witch", "hunter", "dragon", "barbe", "dictator", "joker", "priest", "alchemist", "gunner"]);
+
 /**
  * What a dead wolf can lend the wolf summoner for a night: a wolf's own night power, the shadow wolf's secret vote, or
  * a village power the green wolf stole that plays in a night step after the summoner's. (Not the powers of a death, a
@@ -178,6 +189,7 @@ const REVEAL_MS = 4_500; // the app's card reveal for one death; the game waits 
 const LOVERS_MS = 5_000; // night 1: the lovers open their eyes and see each other
 const JUDGE_MS = 10_000; // after a vote puts someone out: the judge may order a new vote
 const REVOTE_MS = 60_000; // the judge's revote: a one-minute day
+const ANIM_MAYOR_MS = 120_000; // the mayor's election when an animator runs the days (they have no length of their own)
 const SHRINK_MS = 30_000; // all voters but one have voted: the day ends in 30 seconds
 const FLED_VOTE_MS = 30_000; // the one with votes left the game with less than this to go: back to this, to vote again
 const TIE_MS = 30_000; // the day ends on a tie: this much more to break it
@@ -295,7 +307,8 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
   private lookouts = new Map<string, string>(); // lookout → the player he watches
   private spirits = new Map<string, string[]>(); // spirit seer → his two: did one of them kill tonight?
   private cardGifts: string[] = []; // the fortune tellers' cards, delivered at dawn
-  private maryPicks = new Map<string, string>(); // a dead bloody mary → her pick: a wolf dies of it
+  private maryPicks = new Map<string, string>(); // a dead bloody mary → her pick: he dies if he's of the side that killed her
+  private maryFoe = new Map<string, Team>(); // …and that side (none: she left, or died of love or by herself)
   private mediumAsks = new Map<string, { dead: string; text: string }>(); // medium → his question, until answered
   private borrowed = new Map<string, Role>(); // actor, necromancer → his own role: tonight he plays a borrowed one
   private biteVotes = new Map<string, string>(); // vampire → his vote tonight: the most voted is bitten (a tie: nobody)
@@ -312,6 +325,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
   private lastSilenced = new Map<string, string>(); // black wolf → last night's pick: same rule
   private lastCaged = new Map<string, string>(); // policeman → last night's: same rule
   private girlKnown = new Map<string, Record<string, boolean>>(); // hunter → what the little girl showed him: player → with the wolves?
+  private dealtCards = new Map<string, Role>(); // each player's card at the deal (copies, thefts and turns aside)
   private dealt = new Set<Role>(); // the roles in this game: what the alien and the guitarist may name
   private charmed = new Set<string>(); // under a piper's spell
   private alienLeft = new Map<string, { village: number; wolves: number }>(); // alien → wrong guesses he can still afford
@@ -375,11 +389,16 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     this.syncVoice();
     this.syncGraveChat();
     this.sendGod();
-    const snapshot = { ...this.state.toJSON(), chat: this.chatOnly };
+    const snapshot = this.snapshot();
     const json = JSON.stringify(snapshot);
     if (json === this.lastSnapshot) return;
     this.lastSnapshot = json;
     this.broadcast("state", { ...snapshot, serverNow: Date.now() });
+  }
+
+  /** The state as the apps get it: what a schema has no room for comes beside it. */
+  private snapshot() {
+    return { ...this.state.toJSON(), chat: this.chatOnly, animator: this.animView() };
   }
 
   /** A chat room (so from its creation, for good): no voice, everyone writes in the text chat. */
@@ -484,6 +503,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     this.onMessage("joker_pick", (client, msg: { targetId: string }) => this.handleJokerPick(client, msg));
     this.onMessage("dictator_ready", (client, msg: { use: boolean }) => this.handleDictatorReady(client, msg));
     this.onMessage("judge", (client, msg: { revote: boolean }) => this.handleJudge(client, msg));
+    this.onMessage("anim", (client, msg: AnimMessage) => this.handleAnim(client, msg ?? {}));
     this.onMessage("chat", (client, msg: { text: string }) => this.handleChat(client, msg));
     this.onMessage("voice_join", (client) => this.handleVoiceJoin(client));
     // Someone here invited a friend (the invite itself goes through the app's chat): let him in.
@@ -562,6 +582,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
       this.members.set(client.sessionId, uid);
       enterRoom(uid, this.roomName, this.roomId);
     }
+    if (this.animatorBack(client, String(client.auth?.account?.uid ?? options.playerId ?? ""))) return;
     const returning = this.deadSeatOf(String(client.auth?.account?.uid ?? options.playerId ?? ""));
     if (returning) return this.retakeSeat(client, returning);
     if (options.spectator) {
@@ -617,7 +638,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
       map.set(id, map.get(old)!);
       map.delete(old);
     };
-    for (const map of [this.roles, this.powers, this.playerIds, this.accounts, this.privateLogs, this.quitAlive] as Map<
+    for (const map of [this.roles, this.powers, this.dealtCards, this.maryFoe, this.playerIds, this.accounts, this.privateLogs, this.quitAlive] as Map<
       string,
       unknown
     >[]) {
@@ -629,9 +650,15 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     // What he still had to do as he died — his shot, naming the next mayor — waits for him under his new id (else his
     // app can't do it, and he'd stay standing for good: looking alive, heard by the living, yet out of every vote).
     this.pendingShooters = this.pendingShooters.map((s) => (s === old ? id : s));
+    if (this.awake.delete(old)) this.awake.add(id); // (a bloody mary up tonight)
     if (this.pendingSuccession === old) this.pendingSuccession = id;
     if (this.state.shooterId === old) this.state.shooterId = id;
     if (this.state.successionFrom === old) this.state.successionFrom = id;
+    if (this.askShot === old) this.askShot = id;
+    if (this.anim?.id === old) {
+      this.anim.moved(old, id);
+      this.animatorHere(true);
+    }
     // Rebuild the seats in the same order, his under the new id.
     const seats = [...this.state.players.entries()];
     this.state.players.clear();
@@ -651,7 +678,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     client.send("seat_back");
     this.sendRole(id);
     this.sendHistory(client); // with his private lines, now under his new id
-    if (this.lovers?.includes(id)) this.clients.getById(id)?.send("lovers", { ids: this.lovers });
+    if (this.lovers?.includes(id)) this.clients.getById(id)?.send("lovers", { ids: this.lovers, again: true });
     this.updateListing();
     this.abandon.check(this.state.players.values());
   }
@@ -795,7 +822,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
   }
 
   private nameOf(id: string | null | undefined) {
-    return (id && this.state.players.get(id)?.name) || null;
+    return (id && (this.state.players.get(id)?.name ?? (id === this.anim?.id ? this.animSeat.name : null))) || null;
   }
 
   // Network drop or app closed: hold the seat 20 minutes so the app can come back.
@@ -803,6 +830,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     if (this.spectators.has(client.sessionId)) return holdSpectator(this, client);
     const player = this.state.players.get(client.sessionId);
     if (player) player.connected = false;
+    if (this.anim?.id === client.sessionId) this.animatorHere(false);
     this.dropped.add(client.sessionId);
     this.maybeShrinkDay(); // he no longer counts among today's voters
     this.heldSeats.set(client.sessionId, holdSeat(this, client, RECONNECT_SECONDS));
@@ -813,6 +841,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     const id = client.sessionId;
     const player = this.state.players.get(id);
     if (player) player.connected = true;
+    if (this.anim?.id === id) this.animatorHere(true);
     this.dropped.delete(id);
     this.heldSeats.delete(id);
     // Private messages sent while away are lost, and a relaunched app knows nothing: send it all again.
@@ -820,7 +849,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     const role = this.powerOf(id);
     if (this.known.has(id)) client.send("seer_known", this.known.get(id));
     if (role === "detective") client.send("detective_known", this.detectiveKnown.get(id) ?? []);
-    if (this.state.players.get(id)?.silenced) client.send("silenced");
+    if (this.state.players.get(id)?.silenced) this.tellSilenced(id, client);
     const step = this.state.nightStep;
     if (this.nightPack(id) && (step === "wolves" || step === "wolves_more")) {
       if (step === "wolves_more") client.send("hunt_more", { taken: this.huntedTonight() });
@@ -836,9 +865,9 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     if (step === "necromancer" && this.acting.has(id)) client.send("necro_turn", { corpses: this.corpses() });
     const asked = [...this.mediumAsks.values()].find((a) => a.dead === id);
     if (step === "witch_seer" && asked) client.send("medium_question", { text: asked.text });
-    if (this.state.phase === "night" && this.isCaged(id)) client.send("caged");
+    if (this.state.phase === "night" && this.isCaged(id)) this.tell(client, "caged", {}, `caged ${this.state.dayNumber}`);
     if (this.girlKnown.has(id)) client.send("girl_known", this.girlKnown.get(id));
-    if (this.charmed.has(id) || role === "piper") client.send("charmed", { ids: [...this.charmed] });
+    if (this.charmed.has(id) || role === "piper") this.tell(client, "charmed", { ids: [...this.charmed] }, `charmed ${this.charmed.has(id)}`);
     if (this.alienLeft.has(id)) client.send("alien_left", this.alienLeft.get(id));
     if (step === "wolf_powers" && this.powerActors.has(id)) this.sendPowerTurn(id);
     if (step === "green_wolf" && this.acting.has(id)) client.send("green_turn", { left: this.greenLeft.get(id) ?? 0 });
@@ -846,11 +875,11 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     if (this.foxKnown.has(id)) client.send("fox_known", this.foxKnown.get(id));
     if (this.lovers && (this.lovers.includes(id) || role === "cupid")) {
       const partner = this.lovers.find((l) => l !== id && this.lovers!.includes(id));
-      client.send("lovers", { ids: this.lovers, ...(partner ? { roles: { [partner]: this.roles.get(partner) } } : {}) });
+      this.tell(client, "lovers", { ids: this.lovers, ...(partner ? { roles: { [partner]: this.roles.get(partner) } } : {}) });
     }
     if (this.wildModel.has(id)) client.send("wild_model", { targetId: this.wildModel.get(id) });
     this.sendHistory(client);
-    client.send("state", { ...this.state.toJSON(), serverNow: Date.now() });
+    client.send("state", { ...this.snapshot(), serverNow: Date.now() });
     this.abandon.check(this.state.players.values());
   }
 
@@ -864,6 +893,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     this.clearRoomOf(id);
     if (this.voiceRights.delete(id)) dropFromVoice(this.roomId, id).catch(() => {});
     this.graveSent.delete(id);
+    if (this.anim?.id === id) this.animatorHere(false);
     if (this.spectators.delete(id)) {
       this.state.spectators = this.spectators.size;
       return this.updateListing();
@@ -871,9 +901,11 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     const player = this.state.players.get(id);
     const timedOut = this.dropped.delete(id);
     this.heldSeats.delete(id);
+    if (!player && this.state.phase === "gameover") this.passHostIfGone(); // (the animator, the room's host)
     if (!player) return;
-    if (this.state.phase === "lobby" || this.state.phase === "starting") {
-      this.removeFromLobby(id); // during the start countdown he just misses the game
+    if (this.beforeDeal()) {
+      this.removeFromLobby(id); // during the start countdown (or the animator's election) he just misses the game
+      if (this.state.phase === "animator" && this.state.players.size < this.minPlayers()) this.backToLobby("players");
     } else if (this.state.phase !== "gameover") {
       // Quitting on purpose is final; a dropped player who never came back dies too.
       player.connected = false;
@@ -915,6 +947,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     }
     if (this.endGameIfOver()) return;
     // Fleeing the vote mustn't send it to the next one in the count: the village gets time to vote again.
+    if (this.anim && this.state.phase === "day") return this.anim.refresh(); // (his turn, if it was his, is over)
     if (hadVotes && this.state.phase === "day" && this.state.phaseEndsAt - Date.now() < FLED_VOTE_MS) {
       this.setPhaseTimer(FLED_VOTE_MS, () => this.resolveVote());
     }
@@ -944,6 +977,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
   /** A dead player put out with something left to do: it's dropped — no hunter's shot, no mayor after him. */
   private dropPending(id: string) {
     this.pendingShooters = this.pendingShooters.filter((s) => s !== id);
+    if (this.askShot === id) this.asking ? this.answerShot(false) : (this.askShot = "");
     if (this.pendingSuccession === id) {
       this.pendingSuccession = null;
       this.broadcast("mayor_result", { mayorId: null, successor: true });
@@ -963,7 +997,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     for (const [id, member] of [...this.members]) {
       if (member !== uid) continue;
       if (this.state.players.has(id)) {
-        if (this.state.phase === "lobby" || this.state.phase === "starting") this.removeFromLobby(id, "removed");
+        if (this.beforeDeal()) this.removeFromLobby(id, "removed");
         else if (this.gameRunning()) {
           if (this.isAlive(id)) this.removeFromGame(id, "banned");
           else this.dropPending(id); // (dead, but still to shoot or to name a mayor: not any more)
@@ -1010,7 +1044,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
         roomType: this.state.roomType,
         chat: this.chatOnly,
         started: this.state.phase !== "lobby", // "starting" counts: joining is closed
-        players: this.state.players.size,
+        players: this.state.players.size + (this.anim && !this.state.players.has(this.anim.id) ? 1 : 0),
         maxPlayers: this.state.maxPlayers,
         spectators: this.spectators.size,
         phase: this.state.phase,
@@ -1049,6 +1083,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
   private passHostIfGone() {
     const host = this.state.hostId;
     if (this.state.players.get(host)?.connected || this.dropped.has(host)) return; // a dropped host may come back
+    if (this.anim?.id === host && this.animHere) return;
     const next = [...this.state.players.values()].find((p) => p.connected)?.sessionId;
     if (!next) return;
     this.setHost(next);
@@ -1064,8 +1099,9 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     if (this.state.phase !== "gameover" || client.sessionId !== this.state.hostId || this.state.nextRoomId) return;
     if (!roomId || roomId === this.roomId) return;
     const table = [...this.state.players.keys()].map((id) => this.playerIds.get(id) ?? "").filter((id) => id);
+    if (this.anim && this.animSeat.playerId) table.push(this.animSeat.playerId);
     try {
-      const host = this.playerIds.get(client.sessionId) ?? "";
+      const host = this.playerIds.get(client.sessionId) ?? (this.anim?.id === client.sessionId ? this.animSeat.playerId : "");
       if ((await matchMaker.remoteRoomCall<WerewolfRoom>(roomId, "welcome", [host, table])) !== true) return;
     } catch {
       return; // no such room, or not a werewolf one
@@ -1107,8 +1143,8 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
       client.send("error", { code: "not_host" });
       return;
     }
-    if (this.state.players.size < MIN_PLAYERS) {
-      client.send("error", { code: "not_enough_players", min: MIN_PLAYERS });
+    if (this.state.players.size < this.minPlayers()) {
+      client.send("error", { code: "not_enough_players", min: this.minPlayers() });
       return;
     }
     if (!this.mixIsPlayable()) {
@@ -1154,7 +1190,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
   }
 
   private beginGame() {
-    if (this.state.players.size < MIN_PLAYERS) return this.backToLobby("players"); // people left during the countdown
+    if (this.state.players.size < this.minPlayers()) return this.backToLobby("players"); // people left during the countdown
     // The waiting-room log is over; the game's log starts fresh.
     this.publicLog = [];
     this.gameStartedAt = Date.now();
@@ -1163,6 +1199,12 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     this.deadChatLog = [];
     this.broadcast("events", []);
     gameStarted("werewolf"); // (the admin app's numbers)
+    if (this.animMode) this.startAnimatorVote();
+    else this.deal();
+    this.updateListing();
+  }
+
+  private deal() {
     this.assignRoles();
     this.dealTime = DEAL_MS;
     // The roles dealt, the village elects its mayor (if it plays with one), then the first night falls.
@@ -1214,6 +1256,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     for (const role of this.roles.values()) dealt[role] = (dealt[role] ?? 0) + 1;
     this.state.dealt = JSON.stringify(dealt);
     this.powers = new Map(this.roles);
+    this.dealtCards = new Map(this.roles);
     this.dealt = new Set(this.roles.values());
     for (const id of this.roles.keys()) this.equip(id);
 
@@ -1263,8 +1306,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
   }
 
   /** What a role starts with, for whoever just got its card (the deal, or a doubler's copy). */
-  private equip(id: string) {
-    const role = this.roles.get(id);
+  private equip(id: string, role = this.roles.get(id)) {
     if (role === "witch") this.potions.set(id, { revive: true, poison: true });
     if (role === "greenwolf") this.greenLeft.set(id, this.state.greenGuesses);
     if (role === "alien") this.alienLeft.set(id, { village: 5, wolves: 3 });
@@ -1286,7 +1328,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     const face = power === "tripleface" ? { faceFrom: this.faceFrom.get(sessionId) ?? 1 } : {};
     const link = this.links.has(sessionId) ? { link: this.links.get(sessionId) } : {};
     // The beholder's seers and the count's halves (from the deal), the loudmouth's pick, fortune cards in hand.
-    const sees = role === "beholder" ? { seers: this.beholderSaw } : this.countSaw.has(sessionId) ? { count: this.countSaw.get(sessionId) } : {};
+    const sees = power === "beholder" ? { seers: this.beholderSaw } : this.countSaw.has(sessionId) ? { count: this.countSaw.get(sessionId) } : {};
     const shout = this.shouts.has(sessionId) ? { shout: this.shouts.get(sessionId) } : {};
     const cards = this.cards.get(sessionId) ? { cards: this.cards.get(sessionId) } : {};
     // The actor's cards left, the tough guy's wound, the gunner's bullets left.
@@ -1294,7 +1336,8 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
       ? { actorCards: this.actorCards.get(sessionId) }
       : this.actorChoices.has(sessionId) ? { actorChoices: this.actorChoices.get(sessionId) } : {};
     const wounded = this.wounded.has(sessionId) ? { wounded: true } : {};
-    const gun = role === "gunner" ? { bullets: 2 - (this.shots.get(sessionId) ?? 0) } : {};
+    const foe = this.maryFoe.has(sessionId) ? { maryFoe: this.maryFoe.get(sessionId) } : {};
+    const gun = power === "gunner" ? { bullets: 2 - (this.shots.get(sessionId) ?? 0) } : {};
     // The solos: the vampires know each other (and whether their bite is gone), the arsonist his doused, the bandit and his accomplice
     // each other, the cannibal his hunger; everyone his sect, the sectarian everyone's.
     const team = this.teamOf(sessionId);
@@ -1307,7 +1350,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
       : {};
     this.clients.getById(sessionId)?.send("role_assigned", {
       role, power, fresh, spent, ...pack, ...brothers, ...face, ...asleep, ...link, ...sees, ...shout, ...cards, ...acts, ...wounded,
-      ...gun, ...vampires, ...doused, ...band, ...hunger, ...sect,
+      ...gun, ...foe, ...vampires, ...doused, ...band, ...hunger, ...sect,
     });
   }
 
@@ -1321,6 +1364,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
   // witch + seer + detective (+ triple face, seer wolf, dragon…) ----
 
   private startNight() {
+    this.anim?.day(); // (nobody's turn any more, every mic closed)
     this.state.dayNumber += 1;
     this.state.phase = "night";
     for (const p of this.state.players.values()) {
@@ -1602,6 +1646,20 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     });
   }
 
+  private told = new Set<string>(); // the panels already sent to each player: sent again as he comes back, marked so
+
+  /** A panel only he sees ([type]): [again] once he has had it ([key]: this one), so his app doesn't open it twice. */
+  private tell(client: Client | undefined, type: string, data: Record<string, unknown> = {}, key = type) {
+    if (!client) return;
+    const mine = `${client.sessionId}|${key}`;
+    client.send(type, this.told.has(mine) ? { ...data, again: true } : data);
+    this.told.add(mine);
+  }
+
+  private tellSilenced(id: string, client = this.clients.getById(id)) {
+    this.tell(client, "silenced", {}, `silenced ${this.state.dayNumber}`);
+  }
+
   private handleCupid(client: Client, msg: { a: string; b: string }) {
     if (!this.stepActor(client, "cupid", "cupid")) return;
     const { a, b } = msg ?? {};
@@ -1614,7 +1672,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
   private linkLovers(a: string, b: string) {
     this.lovers = [a, b];
     for (const [me, partner] of [[a, b], [b, a]]) {
-      this.clients.getById(me)?.send("lovers", { ids: this.lovers, roles: { [partner]: this.roles.get(partner) } });
+      this.tell(this.clients.getById(me), "lovers", { ids: this.lovers, roles: { [partner]: this.roles.get(partner) } });
       this.logEvent("in_love", { name: this.nameOf(partner), role: this.roles.get(partner) }, me);
     }
     const cupid = this.aliveWithRole("cupid");
@@ -1767,7 +1825,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     this.cages.set(id, target);
     this.visit(id, target);
     this.logEvent("caged_confirm", { name: this.nameOf(target) }, id);
-    this.clients.getById(target)?.send("caged");
+    this.tell(this.clients.getById(target), "caged", {}, `caged ${this.state.dayNumber}`);
     this.logEvent("caged", {}, target); // in his log: why he slept through the night
     this.acted(id);
   }
@@ -2185,7 +2243,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     this.greenLeft.set(id, left);
     // In the policeman's cage nothing is stolen: the guess is spent, and he doesn't learn whether it was right.
     const caged = this.isCaged(target) ? { caged: true } : {};
-    const right = !this.isCaged(target) && this.powerOf(target) === guess;
+    const right = !this.isCaged(target) && this.ownPower(target) === guess;
     const dead = this.lent.get(id); // a summoner playing a dead green wolf: the theft is the dead wolf's
     if (dead) this.greenLeft.set(dead, left);
     if (right) {
@@ -2204,7 +2262,10 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
 
   /** [thief] takes [target]'s power and keeps his own card and side; [target] is a simple villager from now on. */
   private rob(thief: string, target: string) {
-    this.powers.set(thief, this.powerOf(target)!);
+    this.powers.set(thief, this.ownPower(target)!);
+    // An actor playing a card tonight: the actor is stolen, with the cards he has left (the one he plays just goes).
+    const playing = this.borrowed.delete(target);
+    if (playing) this.potions.delete(target);
     this.powers.set(target, "villager");
     this.roles.set(target, "villager");
     this.dealt.add("villager"); // (there is one in the game now, whatever was dealt)
@@ -2579,9 +2640,30 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     this.logEvent("medium_answer", { name: this.nameOf(dead), text, yes }, medium);
   }
 
-  /** Dead bloody maries still in the room: from the night after her death she wakes, and a wolf she points at dies. */
+  /** Dead bloody maries still in the room, killed by a side: from the night after, each wakes to strike it back. */
   private bloodyMaries(): string[] {
-    return this.idsWithRole("bloodymary").filter((id) => !this.isAlive(id) && !!this.clients.getById(id));
+    return this.idsWithRole("bloodymary").filter((id) => !this.isAlive(id) && this.maryFoe.has(id) && !!this.clients.getById(id));
+  }
+
+  /**
+   * A bloody mary dies: the side her hand can reach from the next night. The pack's bite: the pack; a loner's way of
+   * killing: that loner; the vote: the village; a power's (a witch, a hunter, a gunner…): its player's side. Nothing
+   * for a broken heart, leaving, or a death she brought on herself.
+   */
+  private markFoe(id: string, cause: DeathCause, by?: string) {
+    if (this.powerOf(id) !== "bloodymary") return;
+    const foe = MARY_FOES[cause] ?? (by && by !== id && POWER_DEATHS.has(cause) ? this.teamOf(by) : undefined);
+    if (!foe) return;
+    this.maryFoe.set(id, foe);
+    this.logEvent("mary_foe", { side: foe }, id);
+    this.sendRole(id);
+  }
+
+  /** [mary]'s hand kills [target]: he's of the side that killed her (no disguise fools her). */
+  private maryHits(mary: string, target: string) {
+    const foe = this.maryFoe.get(mary);
+    if (!foe || !this.isAlive(target)) return false;
+    return foe === "wolves" ? this.isPack(target) : this.teamOf(target) === foe;
   }
 
   private handleMary(client: Client, msg: { targetId: string }) {
@@ -2900,7 +2982,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
 
   /**
    * The servant takes a dead village player's role, fresh (unused powers, both potions; a triple face starts again as
-   * a seer). She keeps the village's side, and plays her new role this very night when it wakes in this step (a
+   * a seer), but an actor's only with the cards he had left. She keeps her side, and plays her new role this very night when it wakes in this step (a
    * seer, a witch, a fox…); a role whose step has passed tonight (the protector…) plays from the next night.
    */
   private handleInherit(client: Client, msg: { targetId: string }) {
@@ -2909,10 +2991,17 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     if (!id || this.powerOf(id) !== "servant" || !this.heirlooms().includes(from)) return;
     this.visit(id); // (the dead aren't visited)
     const role = this.roles.get(from)!;
-    this.roles.set(id, role);
+    if (this.roles.get(id) === "servant") this.roles.set(id, role); // (a wolf who stole her power keeps his card, and his side)
     this.powers.set(id, role);
     this.spent.delete(id);
-    this.equip(id);
+    this.equip(id, role);
+    // An actor's: the cards he didn't play (or the three still to pick).
+    for (const cards of [this.actorCards, this.actorChoices]) {
+      const left = cards.get(from);
+      if (role !== "actor" || !left) continue;
+      cards.set(id, left);
+      cards.delete(from);
+    }
     if (role === "tripleface") this.faceFrom.set(id, this.state.dayNumber);
     const { witches, others } = this.witchSeerActors();
     const now = witches.includes(id) || others.includes(id);
@@ -2969,7 +3058,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     }
     // The charmed (and the pipers) see who is under the spell; nobody else does.
     const ids = [...this.charmed];
-    for (const seat of [...ids, ...this.idsWithRole("piper")]) this.clients.getById(seat)?.send("charmed", { ids });
+    for (const seat of [...ids, ...this.idsWithRole("piper")]) this.tell(this.clients.getById(seat), "charmed", { ids }, `charmed ${this.charmed.has(seat)}`);
     this.rested(id);
   }
 
@@ -3139,9 +3228,9 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     for (const [cat, house] of this.catVisits) {
       if (this.isAlive(cat) && (this.isPack(house) || attacked.has(house))) dies(cat, "cat");
     }
-    // A dead bloody mary's pick dies if he's a wolf of the pack (no disguise fools her); the cage and a ward stop her.
+    // A dead bloody mary's pick dies if he's of the side that killed her; the cage and a ward stop her.
     for (const [mary, target] of this.maryPicks) {
-      if (this.isAlive(target) && this.isPack(target) && !this.isCaged(target) && !this.isProtected(target)) dies(target, "bloodymary", [mary]);
+      if (this.maryHits(mary, target) && !this.isCaged(target) && !this.isProtected(target)) dies(target, "bloodymary", [mary]);
     }
     // The solos' kills: the cage and a protector's ward stop each of them.
     const shielded = (t: string) => !this.isAlive(t) || this.isCaged(t) || this.isProtected(t);
@@ -3222,7 +3311,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     }
     // (Everyone learns whose house the cat died in, unless the room hides it.)
     const house = (id: string) => (this.option("catHouseHidden") ? {} : { house: this.nameOf(this.catVisits.get(id)) });
-    for (const [id, cause] of deaths) this.kill(id, cause, cause === "cat" ? house(id) : {});
+    for (const [id, cause] of deaths) this.kill(id, cause, cause === "cat" ? house(id) : {}, killers.get(id)?.[0]);
     // The borrowed powers are played: actors and necromancers again (with nothing of the night left).
     for (const [id, own] of this.borrowed) {
       this.powers.set(id, own);
@@ -3347,7 +3436,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
       if (!this.isAlive(silenced)) continue;
       if (this.state.protectorShield && this.isProtected(silenced)) continue; // the shield stops the silence too
       this.state.players.get(silenced)!.silenced = true;
-      this.clients.getById(silenced)?.send("silenced");
+      this.tellSilenced(silenced);
       this.logEvent("silenced", { name: this.nameOf(silenced) });
     }
     for (const robbed of this.stolenFrom) {
@@ -3381,6 +3470,17 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
       this.state.phase = "reveal";
       this.setPhaseTimer(ms, () => this.afterDeaths(next));
       return;
+    }
+    // A hunter the animator put out: he says whether he shoots.
+    if (this.askShot && this.pendingShooters[0] === this.askShot) {
+      if (this.anim) {
+        this.state.phase = "reveal";
+        this.asking = true;
+        this.afterShot = next;
+        this.setPhaseTimer(ANIM.shot, () => this.answerShot(true));
+        return;
+      }
+      this.askShot = "";
     }
     const shooter = this.pendingShooters.shift();
     if (shooter) return this.startHunterShot(shooter, next);
@@ -3435,7 +3535,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     const player = this.state.players.get(id);
     if (!player) return;
     const st = this.state;
-    const waiting = this.pendingShooters.includes(id) || st.shooterId === id || this.pendingSuccession === id || st.successionFrom === id;
+    const waiting = this.pendingShooters.includes(id) || this.askShot === id || st.shooterId === id || this.pendingSuccession === id || st.successionFrom === id;
     player.aiming = !player.alive && waiting;
   }
 
@@ -3446,7 +3546,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     this.state.shooterId = "";
     this.stand(hunter);
     if (target && this.isAlive(target)) {
-      this.kill(target, "hunter");
+      this.kill(target, "hunter", {}, hunter);
     }
     if (this.endGameIfOver()) return;
     this.afterDeaths(this.afterShot);
@@ -3481,7 +3581,8 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     this.clearVotes();
     this.dayShrunk = false;
     this.logEvent("mayor_election");
-    this.setPhaseTimer(this.state.roundSeconds * 1000 + this.dealTime, () => this.resolveMayor());
+    const ms = this.animMode ? ANIM_MAYOR_MS : this.state.roundSeconds * 1000;
+    this.setPhaseTimer(ms + this.dealTime, () => this.resolveMayor());
     this.dealTime = 0;
   }
 
@@ -3596,6 +3697,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
 
   /** The day: players debate and vote at the same time; the vote is counted when the time runs out. */
   private openDebate(ms = this.state.roundSeconds * 1000) {
+    if (this.animWanted && this.animCandidates().length > 0) return this.startAnimatorVote();
     this.state.phase = "day";
     this.dayOpenedAt = Date.now();
     this.clearVotes();
@@ -3603,7 +3705,12 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     this.tieExtended = false;
     if (this.shadowSummoned && !this.hiddenVotes) this.castShadow(); // the summoned shadow wolf's
     this.shadowSummoned = false;
-    this.setPhaseTimer(ms, () => this.resolveVote());
+    if (this.anim) {
+      this.anim.day(); // the day is the animator's: no length
+      return this.noTimer();
+    }
+    // (The room plays with an animator and has none for now: a day as usual, two minutes at least.)
+    this.setPhaseTimer(this.animMode ? Math.max(ANIM_MAYOR_MS, ms) : ms, () => this.resolveVote());
   }
 
   /** Living, connected players who may vote today (the silenced can't). */
@@ -3613,7 +3720,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
 
   /** Once all of them but one have voted, the day's (or election day's) time drops to 30 seconds (if it was longer). */
   private maybeShrinkDay() {
-    if ((this.state.phase !== "day" && this.state.phase !== "mayor") || this.dayShrunk) return;
+    if ((this.state.phase !== "day" && this.state.phase !== "mayor") || this.dayShrunk || (this.anim && this.state.phase === "day")) return;
     const voters = this.eligibleVoters();
     if (voters.filter((p) => this.voteOf(p.sessionId)).length < voters.length - 1) return;
     if (this.state.phaseEndsAt - Date.now() <= SHRINK_MS) return;
@@ -3649,7 +3756,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     const shown = guilty ? (this.roles.get(target) ?? "") : "villager";
     this.state.players.get(target)!.revealedRole = shown;
     if (!guilty) this.logEvent("barbe", { name: this.nameOf(target), role: shown, guilty });
-    if (guilty) this.kill(target, "barbe");
+    if (guilty) this.kill(target, "barbe", {}, id);
     else this.kill(id, "barbe_fail");
     this.afterDayPower();
   }
@@ -3662,7 +3769,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     this.spent.add(id);
     this.sendRole(id);
     const right = this.againstVillage(target);
-    this.kill(target, "dictator");
+    this.kill(target, "dictator", {}, id);
     if (right) {
       if (this.pendingSuccession === target) {
         this.pendingSuccession = null; // the title goes to him
@@ -3679,6 +3786,15 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
   /** After a day power's deaths: reveals, hunters, succession — then the discussion goes on. */
   private afterDayPower() {
     if (this.endGameIfOver()) return;
+    if (this.anim) {
+      this.anim.pause();
+      return this.afterDeaths(() => {
+        if (!this.anim) return this.openDebate(); // (gone meanwhile)
+        this.state.phase = "day";
+        this.noTimer();
+        this.anim.resume();
+      });
+    }
     const left = Math.max(10_000, this.state.phaseEndsAt - Date.now());
     this.afterDeaths(() => {
       this.state.phase = "day"; // the votes already cast stay
@@ -3754,7 +3870,8 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
 
   private handleDayVote(client: Client, msg: { targetId: string }) {
     const phase = this.state.phase;
-    if (phase !== "day" && phase !== "mayor") return;
+    if (phase === "animator") return this.voteAnimator(client.sessionId, msg?.targetId);
+    if ((phase !== "day" || this.anim) && phase !== "mayor") return; // (the animator's vote: one after another, "anim")
     const voter = this.state.players.get(client.sessionId);
     if (!voter || !this.votes(client.sessionId) || voter.silenced) return; // the black wolf's victim doesn't vote today…
     if (!this.isAlive(msg?.targetId)) return; // voting for yourself is allowed
@@ -3844,7 +3961,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     const p = this.showCard(id);
     this.sendRole(id);
     this.logEvent("gunner_shot", { by: p.name, name: this.nameOf(target) });
-    this.kill(target, "gunner");
+    this.kill(target, "gunner", {}, id);
     this.afterDayPower();
   }
 
@@ -3909,11 +4026,11 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
   private endJoker(target: string | null) {
     const joker = this.state.jokerId;
     this.state.jokerId = "";
-    if (target) this.completeVote(target, this.pendingVote, "joker");
+    if (target) this.completeVote(target, this.pendingVote, "joker", undefined, joker);
     else this.completeVote(joker, this.pendingVote, "vote");
   }
 
-  private completeVote(excluded: string | null, votes: string[], cause: DeathCause, saved?: string) {
+  private completeVote(excluded: string | null, votes: string[], cause: DeathCause, saved?: string, by?: string) {
     const bestCount = excluded ? votes.filter((v) => v === excluded).length : 0;
 
     const voters = this.aliveCount() + (this.isAlive(this.state.mayorId) ? 1 : 0);
@@ -3929,7 +4046,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
       this.spent.add(excluded!);
       this.state.players.get(excluded!)!.revealedRole = "idiot";
       this.sendRole(excluded!);
-    } else if (excluded) this.kill(excluded, cause);
+    } else if (excluded) this.kill(excluded, cause, {}, by);
 
     this.broadcast("vote_result", { ...record, votes: bestCount, voters, ...(saved ? { saved } : {}) });
     if (excluded && !idiot && cause === "vote") this.chameleonsRob(excluded);
@@ -3979,6 +4096,220 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
       this.sendRole(thief);
       this.sendRole(first);
     }
+  }
+
+  // ---- the animator (a room setting: he runs the days) ----
+
+  private anim: Animator | null = null;
+  private animSeat = { name: "", uid: "", avatar: 0, frame: 0, vip: "", playerId: "" };
+  private animHere = true; // his app is connected
+  private animGoneTimer: { clear(): void } | null = null;
+  private animWanted = false; // he left, or the players want another: one is elected as soon as the day allows
+  private lastAnim = ""; // …not him again
+  private askShot = ""; // a hunter he put out: does he shoot?
+  private asking = false; // …he's being asked now
+
+  private get animMode() {
+    return this.option("animator") && !this.chatOnly;
+  }
+
+  /** The animator doesn't play: one more is needed. */
+  private minPlayers() {
+    return MIN_PLAYERS + (this.animMode ? 1 : 0);
+  }
+
+  /** No card dealt yet: whoever leaves just isn't in this game. */
+  private beforeDeal() {
+    const phase = this.state.phase;
+    return phase === "lobby" || phase === "starting" || (phase === "animator" && this.roles.size === 0);
+  }
+
+  /** Nothing to wait for: the day goes on until the animator's vote. */
+  private noTimer() {
+    this.phaseTimer?.clear();
+    this.state.phaseEndsAt = 0;
+  }
+
+  /** What the apps show of him and his day (null: the room plays without one). */
+  private animView() {
+    if (!this.animMode) return null;
+    const candidates = this.state.phase === "animator" ? { candidates: this.animCandidates() } : {};
+    if (!this.anim) return { id: "", ...candidates };
+    const { playerId: _, ...seat } = this.animSeat;
+    return {
+      ...seat, id: this.anim.id, connected: this.animHere, ...this.anim.view(), ...candidates,
+      need: Math.floor(this.livingSeats().length / 2) + 1, askShot: this.asking ? this.askShot : "",
+    };
+  }
+
+  /** Before the deal, anyone here; once the game runs, the dead who are still here (the living have a card to play). */
+  private animCandidates() {
+    const opening = this.roles.size === 0;
+    return [...this.state.players].filter(([id, p]) => p.connected && (opening || (!p.alive && !p.aiming && id !== this.lastAnim))).map(([id]) => id);
+  }
+
+  /** A minute to elect the animator: as the game opens, before the deal; or a new one, by day. */
+  private startAnimatorVote() {
+    this.state.phase = "animator";
+    this.clearVotes();
+    this.logEvent("animator_election");
+    this.setPhaseTimer(ANIM.elect, () => this.resolveAnimator());
+  }
+
+  private voteAnimator(id: string, target: string) {
+    const voter = this.state.players.get(id);
+    if (!voter || !this.votes(id) || !this.animCandidates().includes(target)) return;
+    voter.votedFor = voter.votedFor === target ? "" : target;
+    const voters = [...this.state.players.values()].filter((p) => p.alive && p.connected);
+    if (voters.every((p) => p.votedFor) && this.state.phaseEndsAt - Date.now() > ANIM.vote) {
+      this.setPhaseTimer(ANIM.vote, () => this.resolveAnimator()); // everyone has voted
+    }
+  }
+
+  /** The most voted (a tie: one of them, at random; nobody voted: the host, else anyone). */
+  private resolveAnimator() {
+    const candidates = this.animCandidates();
+    const opening = this.roles.size === 0;
+    const votes = [...this.state.players.values()].filter((p) => this.votes(p.sessionId)).map((p) => p.votedFor);
+    const top = topCandidates(votes.filter((v) => candidates.includes(v)));
+    const host = this.state.hostId;
+    const id = top.length ? pickRandom(top) : candidates.includes(host) && opening ? host : candidates.length ? pickRandom(candidates) : "";
+    this.clearVotes();
+    if (id) this.takeAnimator(id, opening);
+    if (opening) return id ? this.deal() : this.backToLobby("players");
+    this.openDebate();
+  }
+
+  /** [id] runs the days from now on: he leaves the table (a dead player keeps his place among the dead). */
+  private takeAnimator(id: string, opening: boolean) {
+    const { name, uid, avatar, frame, vip } = this.state.players.get(id)!;
+    this.animSeat = { name, uid, avatar, frame, vip, playerId: this.playerIds.get(id) ?? "" };
+    this.animHere = true;
+    this.animWanted = false;
+    this.anim = new Animator(id, {
+      living: () => this.livingSeats(),
+      mayTalk: (x) => this.isAlive(x) && !!this.state.players.get(x)?.connected && !this.state.players.get(x)!.silenced,
+      voters: () => [...this.state.players.keys()].filter((x) => this.votes(x) && !this.state.players.get(x)!.silenced),
+      mayVote: (x) => this.votes(x) && !!this.state.players.get(x)?.connected && !this.state.players.get(x)!.silenced,
+      mayBeVoted: (x) => this.isAlive(x) && !this.state.players.get(x)!.silenced && x !== this.state.spared,
+      mayor: () => this.state.mayorId,
+      clearVotes: () => this.clearVotes(),
+      vote: (voter, target) => this.castInTurn(voter, target),
+      tally: (x) => this.withMarks(this.aliveVotes(2)).filter((v) => v === x).length,
+      voteOver: () => {
+        this.tieExtended = true; // (a tie: nobody goes out)
+        this.resolveVote();
+      },
+      after: (ms, then) => this.clock.setTimeout(then, ms),
+    });
+    if (opening) {
+      this.state.players.delete(id);
+      this.playerIds.delete(id);
+      this.accounts.delete(id);
+      this.rolePicks.delete(id);
+    }
+    this.graveSent.delete(id);
+    this.logEvent("animator", { name });
+    this.updateListing();
+  }
+
+  /** A vote cast in its turn: final (secret, on a shadow wolf's day). */
+  private castInTurn(voter: string, target: string) {
+    if (this.hiddenVotes) {
+      this.hiddenVotes.set(voter, target);
+      this.clients.getById(voter)?.send("secret_vote", { mine: target });
+    } else this.state.players.get(voter)!.votedFor = target;
+    this.votedAt.set(voter, ++this.voteSeq);
+  }
+
+  /** His app came or went: gone a minute, another is elected. */
+  private animatorHere(here: boolean) {
+    this.animHere = here;
+    this.animGoneTimer?.clear();
+    this.animGoneTimer = null;
+    if (!here && this.gameRunning()) this.animGoneTimer = this.clock.setTimeout(() => this.dropAnimator("animator_gone"), ANIM.gone);
+  }
+
+  /** He left and comes back in time, on a new connection. */
+  private animatorBack(client: Client, playerId: string) {
+    const a = this.anim;
+    if (!a || !playerId || playerId !== this.animSeat.playerId || this.state.players.has(a.id) || this.clients.getById(a.id)) return false;
+    const old = a.id;
+    a.moved(old, client.sessionId);
+    if (this.state.hostId === old) this.state.hostId = client.sessionId;
+    this.heldSeats.get(old)?.reject("replaced");
+    this.heldSeats.delete(old);
+    this.dropped.delete(old);
+    this.animatorHere(true);
+    client.send("seat_back");
+    return true;
+  }
+
+  /** The room has no animator: he watches from now on, and another is elected (now, if it's day). */
+  private dropAnimator(why: "animator_gone" | "animator_replaced") {
+    const a = this.anim;
+    if (!a || !this.gameRunning()) return;
+    a.close();
+    this.animGoneTimer?.clear();
+    this.logEvent(why, { name: this.nameOf(a.id) });
+    this.anim = null;
+    this.lastAnim = a.id;
+    this.animWanted = true;
+    if (!this.state.players.has(a.id) && (this.clients.getById(a.id) || this.heldSeats.has(a.id))) {
+      this.spectators.add(a.id);
+      this.state.spectators = this.spectators.size;
+    }
+    this.updateListing();
+    if (this.state.phase === "day") this.openDebate();
+  }
+
+  private handleAnim(client: Client, msg: AnimMessage) {
+    const a = this.anim, id = client.sessionId;
+    if (!a || !this.gameRunning()) return;
+    const target = typeof msg.targetId === "string" ? msg.targetId : "";
+    const day = this.state.phase === "day";
+    if (id === a.id) {
+      if (msg.do === "shot") return this.answerShot(msg.on === true);
+      if (this.state.phase === "night" || this.state.phase === "animator") return;
+      const alive = this.isAlive(target);
+      if (msg.do === "mic" && alive) a.mic(target, msg.on === true);
+      else if (msg.do === "mics") a.mics(msg.on === true);
+      else if (msg.do === "seconds" && ANIM_SECONDS.includes(Number(msg.seconds))) a.seconds = Number(msg.seconds);
+      if (!day) return;
+      if (msg.do === "floor" && alive && !this.state.players.get(target)!.silenced) a.floor(target);
+      else if (msg.do === "next") a.next();
+      else if (msg.do === "vote" && alive) a.startVote(target);
+      else if (msg.do === "out" && alive) {
+        this.kill(target, "animator");
+        if (this.pendingShooters.includes(target)) this.askShot = target;
+        this.afterDayPower();
+      }
+      return;
+    }
+    if (!day) return;
+    if (msg.do === "pick") return a.pick(id, target);
+    if (msg.do === "confirm") return a.confirm(id, target);
+    const player = this.state.players.get(id);
+    if (!player?.alive) return;
+    if (msg.do === "pass") a.pass(id);
+    else if (msg.do === "hand" && !player.silenced) a.hand(id);
+    else if (msg.do === "replace") {
+      if (!a.against.delete(id)) a.against.add(id);
+      if (a.against.size > this.livingSeats().length / 2) this.dropAnimator("animator_replaced");
+    }
+  }
+
+  /** The animator's answer: the hunter he put out shoots, or not. */
+  private answerShot(allow: boolean) {
+    if (!this.asking) return;
+    const id = this.askShot, next = this.afterShot;
+    this.asking = false;
+    this.askShot = "";
+    this.pendingShooters = this.pendingShooters.filter((s) => s !== id);
+    if (allow) return this.startHunterShot(id, next);
+    this.logEvent("animator_no_shot", { name: this.nameOf(id) });
+    this.stand(id);
+    this.afterDeaths(next);
   }
 
   // ---- chat ----
@@ -4033,7 +4364,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     const phase = this.state.phase;
     const payload: ChatLine = {
       from: id,
-      name: player?.name ?? account?.name ?? "spectator",
+      name: player?.name ?? this.nameOf(id) ?? account?.name ?? "spectator",
       uid: player?.uid ?? account?.uid ?? "",
       avatar: player?.avatar ?? account?.avatar ?? 0,
       frame: player?.frame ?? account?.frame ?? 0,
@@ -4049,8 +4380,8 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
       for (const c of this.clients) if (this.inGraveyard(c.sessionId)) c.send("chat", payload);
       return;
     }
-    if (!player) return; // watching a room that isn't playing: nobody to write to
-    if (player.silenced && this.gameRunning()) {
+    if (!player && id !== this.anim?.id) return; // watching a room that isn't playing: nobody to write to
+    if (player?.silenced && this.gameRunning()) {
       client.send("error", { code: "silenced_chat" }); // no voice, no vote, no writing today
       return;
     }
@@ -4079,9 +4410,9 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
   private handleEmoji(client: Client, msg: { id: string }) {
     const id = client.sessionId;
     const player = this.state.players.get(id); // (spectators have no seat to show it over)
-    if (!player) return;
+    if (!player && id !== this.anim?.id) return;
     const graveyard = this.inGraveyard(id);
-    if (!graveyard && this.gameRunning() && (this.state.phase === "night" || player.silenced)) return;
+    if (!graveyard && this.gameRunning() && (this.state.phase === "night" || player?.silenced)) return;
     const emoji = msg?.id;
     if (!emojisOpen(this.vips.has(id)) || !emojiAllowed(this.emojiAt, id, emoji)) return;
     const payload = { from: id, id: emoji };
@@ -4118,6 +4449,11 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     const id = client.sessionId;
     const st = this.state;
     return st.phase === "night" && st.nightStep === step && this.acting.has(id) && this.powerOf(id) === role && this.isAlive(id);
+  }
+
+  /** His power, the actor's card of the night aside (he's an actor all the same). */
+  private ownPower(id: string): Role | undefined {
+    return this.villageDisabled ? this.powerOf(id) : this.borrowed.get(id) ?? this.powerOf(id);
   }
 
   /** What he does at night: his role, or the one the green wolf stole ("villager" for the victim). */
@@ -4191,13 +4527,15 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
    * Every death goes through here: the app plays a card reveal for each death_reveal. A hunter killed
    * in play (not by leaving) shoots once the reveals are over; his own app skips his reveal.
    */
-  private kill(sessionId: string, cause: DeathCause, more: Record<string, unknown> = {}) {
+  private kill(sessionId: string, cause: DeathCause, more: Record<string, unknown> = {}, by?: string) {
     const player = this.state.players.get(sessionId);
     if (!player?.alive) return;
     player.alive = false;
     // (A wolf trickster's victim shows the trickster's card; the trickster, when he dies, his own.)
     player.revealedRole = this.fakeReveals.has(sessionId) ? "wolftrickster" : (this.roles.get(sessionId) ?? "");
+    player.dealtRole = this.fakeReveals.has(sessionId) ? "wolftrickster" : (this.dealtCards.get(sessionId) ?? player.revealedRole);
     if (this.infected.has(sessionId)) player.infectedShown = true;
+    this.markFoe(sessionId, cause, by);
     const inPlay = cause !== "quit" && cause !== "timeout" && cause !== "banned"; // (put out: no card show, no shot)
     const shooter = inPlay && this.isHunter(sessionId);
     const marks = this.deathMarks(sessionId);
@@ -4359,6 +4697,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     if (this.voiceGate && this.gameRunning()) return NO_VOICE;
     const phase = this.state.phase;
     const night = phase === "night";
+    if (this.anim?.id === id) return this.gameRunning() ? { talk: !night, hear: !night } : { talk: true, hear: true };
     if (this.spectators.has(id)) return { talk: false, hear: !night };
     const player = this.state.players.get(id);
     if (!player) return { talk: false, hear: false };
@@ -4370,7 +4709,9 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
       const wolf = this.nightPack(id);
       return { talk: wolf, hear: wolf };
     }
-    return { talk: phase !== "judge" && phase !== "dictator" && phase !== "joker" && !player.silenced, hear: true };
+    // The animator's day: only those he lets talk (and whoever is choosing his last shot or the next mayor).
+    const quiet = this.anim && phase !== "mayor" && phase !== "animator" && !player.aiming && !this.anim.talks(id);
+    return { talk: phase !== "judge" && phase !== "dictator" && phase !== "joker" && !player.silenced && !quiet, hear: true };
   }
 
   private gameRunning() {
@@ -4381,6 +4722,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
   /** Out of the game (dead, or watching) while it runs: he gets the graveyard voice room. */
   private inGraveyard(id: string) {
     if (this.admins.has(id)) return this.gameRunning();
+    if (this.anim?.id === id) return false; // (a dead player may be the animator)
     const player = this.state.players.get(id);
     // (a dead hunter or mayor still to choose isn't there yet: he stays with the living until it's done)
     return this.gameRunning() && (this.spectators.has(id) || (player?.alive === false && !player.aiming));
@@ -4409,7 +4751,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     if (!this.voiceOn) return client.send("voice", { enabled: false, chat: this.chatOnly });
     const id = client.sessionId;
     this.voiceRights.set(id, "joining"); // (checkVoice grants his rights once he's in)
-    const name = this.state.players.get(id)?.name ?? "spectator";
+    const name = this.nameOf(id) ?? "spectator";
     const hidden = this.admins.has(id);
     client.send("voice", { enabled: true, ...(await voiceToken(this.roomId, id, name, NO_VOICE, false, hidden)) });
   }
@@ -4496,6 +4838,8 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
   /** A null winner means the room ran out of time: nobody wins. The room then closes after a visible 60s. */
   private endGame(winner: Winner | null) {
     this.state.phase = "gameover";
+    this.anim?.close();
+    this.animGoneTimer?.clear();
     this.passHostIfGone(); // a host who quit mid-game can't recreate the room
     this.state.nightStep = "";
     this.state.nightRoles = "";

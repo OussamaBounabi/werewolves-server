@@ -3,7 +3,7 @@ import { Room, Client, ServerError } from "colyseus";
 import { randomAvatar, randomFrame } from "../avatars.js";
 import { accountFor, accountsEnabled, isAdmin, isFriendOfAny, recordTable, settings, vipLevel, type Account } from "../accounts.js";
 import { enterRoom, leaveRoom } from "../presence.js";
-import { COLORS, bestColor, botChallenges, botMove, canPlay, colorOf, isWild, kindOf, newDeck, points, shuffle, type BotLevel, type Color } from "../uno.js";
+import { COLORS, botChallenges, botMove, canPlay, colorOf, isWild, kindOf, newDeck, points, shuffle, type BotLevel, type Color } from "../uno.js";
 import { closeVoice, dropFromVoice, setVoiceRights, voiceEnabled, voiceToken } from "../voice.js";
 import { Abandon, holdSeat, holdSpectator } from "./abandoned.js";
 import { TableTalk } from "./tableTalk.js";
@@ -158,6 +158,8 @@ export class UnoRoom extends Room<{ metadata: Meta }> {
     on<{ level: string }>("add_bot", (c, m) => this.handleAddBot(c, m.level));
     on<{ id: string }>("remove_bot", (c, m) => this.handleRemoveBot(c, m.id));
     on<{ id: string }>("partner", (c, m) => this.handlePartner(c, m.id));
+    on<{ a: string; b: string }>("swap_seats", (c, m) => this.handleSwapSeats(c, m.a, m.b));
+    on("shuffle_seats", (c) => this.handleShuffleSeats(c));
     on("start_game", (c) => this.handleStart(c));
     on("sit", (c) => this.handleSit(c));
     on<{ card: string; color?: string; target?: string }>("play", (c, m) => this.handlePlay(this.idOf(c), String(m.card), m.color, m.target));
@@ -408,6 +410,18 @@ export class UnoRoom extends Room<{ metadata: Meta }> {
     if (!partner) return;
     const others = this.seats.filter((x) => x.id !== host && x.id !== partnerId);
     this.seats = [this.seat(host)!, others[0], partner, others[1]].filter((x) => x !== undefined);
+  }
+
+  /** Before the start, the host changes two players' places (with teams, their sides too), or shuffles them all. */
+  private handleSwapSeats(client: Client, a: string, b: string) {
+    if (this.phase !== "lobby" || this.idOf(client) !== this.hostId) return;
+    const [i, j] = [a, b].map((id) => this.seats.findIndex((s) => s.id === id));
+    if (i < 0 || j < 0) return;
+    [this.seats[i], this.seats[j]] = [this.seats[j], this.seats[i]];
+  }
+
+  private handleShuffleSeats(client: Client) {
+    if (this.phase === "lobby" && this.idOf(client) === this.hostId) shuffle(this.seats);
   }
 
   private handleStart(client: Client) {
@@ -858,10 +872,11 @@ export class UnoRoom extends Room<{ metadata: Meta }> {
       const level = seat.bot ?? "hard";
       const hand = this.hands.get(id)!;
       const fewestOther = Math.min(...this.seats.filter((s) => !this.sameSide(s.id, id)).map((s) => this.hands.get(s.id)!.length));
-      const move = () =>
+      const partner = this.hands.get(this.partnerOf(id)); // (2 vs 2: it sees his hand, as players do)
+      const move = (only?: string) =>
         botMove({
           level, hand, top: this.top, color: this.color, pending: this.stacking ? this.pending : 0,
-          nextCards: this.hands.get(this.after(id))?.length ?? 7, fewestOther,
+          nextCards: this.hands.get(this.after(id))?.length ?? 7, fewestOther, partner, stacking: this.stacking, only,
         });
       // A +4 waits for it: stack one if it may, else challenge it now and then, or draw.
       if (this.d4 && !(this.stacking && move())) {
@@ -873,19 +888,26 @@ export class UnoRoom extends Room<{ metadata: Meta }> {
       if (!m) {
         this.handleDraw(id);
         if (this.turn !== id || !this.drew) return this.sync();
-        const drawn = this.drew;
-        const worth = kindOf(drawn) !== "swap" || fewestOther < hand.length - 1; // (a swap only for fewer cards)
-        m = canPlay(drawn, this.top, this.color) && worth ? { card: drawn, color: isWild(drawn) ? bestColor(hand.filter((c) => c !== drawn)) : undefined } : null;
-        if (!m) return this.sync(); // (it passes by itself)
+        m = move(this.drew);
+        if (!m) {
+          // Kept: shown a moment, like one that doesn't go.
+          this.timer?.clear();
+          this.timer = this.clock.setTimeout(() => (this.handlePass(id), this.sync()), PASS_MS);
+          return this.sync();
+        }
       }
       if (hand.length === 2 && (level !== "easy" || Math.random() < 0.7)) this.handleUno(id);
-      this.handlePlay(id, m.card, m.color ?? (isWild(m.card) ? "r" : undefined), this.botTarget(id));
+      this.handlePlay(id, m.card, m.color ?? (isWild(m.card) ? "r" : undefined), this.botTarget(id, m.card));
       this.sync();
     }, (delayMs + 900 + Math.random() * 900) * UnoRoom.botSpeed);
   }
 
-  /** Whom a bot's targeted +2 or hand swap names: of the other side, the one holding the fewest cards. */
-  private botTarget(id: string) {
+  /** Whom a bot's targeted +2 or hand swap names: of the other side, the one holding the fewest cards. 2 vs 2, a swap
+   *  leaving one card that always goes: his partner, who goes out with it. */
+  private botTarget(id: string, card: string) {
+    const hand = this.hands.get(id)!;
+    const partner = this.partnerOf(id);
+    if (partner && kindOf(card) === "swap" && hand.length === 2 && hand.every(isWild)) return partner;
     const theirs = this.seats.filter((s) => !this.sameSide(s.id, id));
     return theirs.sort((a, b) => this.hands.get(a.id)!.length - this.hands.get(b.id)!.length)[0]?.id;
   }

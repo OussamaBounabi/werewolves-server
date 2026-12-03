@@ -4,6 +4,7 @@ import { ColyseusTestServer } from "@colyseus/testing";
 import appConfig from "../src/app.config.js";
 import { WerewolfState } from "../src/rooms/schema/WerewolfState.js";
 import { chatLines, moderate } from "../src/rooms/moderate.js";
+import { ANIM } from "../src/rooms/animator.js";
 
 async function waitFor(condition: () => boolean, timeoutMs = 3_000) {
   const deadline = Date.now() + timeoutMs;
@@ -67,6 +68,247 @@ describe("WerewolfRoom", () => {
     assert.strictEqual(room.state.phase, "night");
     assert.strictEqual(room.state.nightStep, "protector");
     assert.strictEqual(room.state.nightRoles, "protector");
+  });
+
+  describe("with an animator", () => {
+    const times = { ...ANIM };
+    afterEach(() => Object.assign(ANIM, times));
+    const MIX = { ...ONE_OF_EACH, animator: true, hunter: true, villagers: 2 };
+
+    /** A game of [n] (the first one elected animator) on its first day. */
+    async function firstDay(n = 7, options: object = MIX) {
+      const room = await colyseus.createRoom<WerewolfState>("werewolf", options);
+      const r = room as any;
+      const clients: any[] = [];
+      for (let i = 0; i < n; i++) clients.push(await colyseus.connectTo(room, { name: `P${i}`, playerId: `device${i}` }));
+      const views: any[] = [];
+      for (const [i, c] of clients.entries()) {
+        c.onMessage("*", () => {});
+        c.onMessage("state", (s: any) => (views[i] = s));
+      }
+      r.beginGame();
+      const [boss] = clients;
+      for (const c of clients) c.send("day_vote", { targetId: boss.sessionId });
+      await waitFor(() => [...room.state.players.values()].every((p) => p.votedFor === boss.sessionId));
+      r.resolveAnimator();
+      const opened = room.state.phase;
+      if (opened === "mayor") r.resolveMayor();
+      r.startDay();
+      await waitFor(() => views[1]?.phase === "day" && views[0]?.animator?.id === boss.sessionId);
+      const table = clients.slice(1);
+      const anim = (msg: object) => boss.send("anim", msg);
+      const byRole = (role: string) => table.find((c) => r.roles.get(c.sessionId) === role);
+      const talk = (c: any) => r.phaseVoiceRightsOf(c.sessionId).talk;
+      return { room, r, clients, boss, table, views, anim, byRole, talk, opened };
+    }
+
+    it("is elected first, before the deal and the mayor; he has no card, no vote, and can't be picked", async () => {
+      const room = await colyseus.createRoom<WerewolfState>("werewolf", MIX);
+      const r = room as any;
+      const clients: any[] = [];
+      for (let i = 0; i < 6; i++) clients.push(await colyseus.connectTo(room));
+      const errors: any[] = [];
+      clients[0].onMessage("error", (e: any) => errors.push(e));
+      for (const c of clients) c.onMessage("*", () => {});
+      r.beginGame();
+      assert.deepStrictEqual([room.state.phase, r.roles.size, r.animView().candidates.length], ["animator", 0, 6]);
+      assert.ok(room.state.phaseEndsAt - Date.now() > 55_000);
+      clients[1].send("day_vote", { targetId: clients[2].sessionId });
+      clients[3].send("day_vote", { targetId: clients[2].sessionId });
+      clients[4].send("day_vote", { targetId: clients[5].sessionId });
+      await waitFor(() => room.state.players.get(clients[4].sessionId)?.votedFor === clients[5].sessionId);
+      await clients[5].leave(true); // (no card yet: he just isn't in this game)
+      await waitFor(() => room.state.players.size === 5);
+      assert.strictEqual(room.state.phase, "animator");
+      r.resolveAnimator();
+      const id = clients[2].sessionId;
+      assert.deepStrictEqual([room.state.phase, r.anim.id, r.roles.size], ["mayor", id, 4]);
+      assert.ok(!room.state.players.has(id) && !r.roles.has(id));
+      assert.ok(room.state.phaseEndsAt - Date.now() > 110_000); // (the days have no length: two minutes to elect the mayor)
+      assert.deepStrictEqual(r.phaseVoiceRightsOf(clients[0].sessionId), { talk: true, hear: true }); // as always
+      clients[0].send("day_vote", { targetId: id });
+      clients[2].send("day_vote", { targetId: clients[0].sessionId }); // (no vote of his own)
+      await new Promise((res) => setTimeout(res, 100));
+      assert.ok([...room.state.players.values()].every((p) => !p.votedFor));
+      r.resolveMayor();
+      assert.strictEqual(room.state.phase, "night");
+      assert.deepStrictEqual(r.phaseVoiceRightsOf(id), { talk: false, hear: false }); // the night is nobody's but the players'
+      assert.deepStrictEqual([room.metadata.players], [5]);
+    });
+
+    it("needs one more player; nobody voted: the host; too few left: back to the waiting room", async () => {
+      const room = await colyseus.createRoom<WerewolfState>("werewolf", { ...MIX, wolves: 1, villagers: 1 });
+      const r = room as any;
+      const clients: any[] = [];
+      for (let i = 0; i < 4; i++) clients.push(await colyseus.connectTo(room));
+      const error = clients[0].waitForMessage("error");
+      clients[0].send("start_game");
+      assert.deepStrictEqual(((await error) as any).min, 5);
+      clients.push(await colyseus.connectTo(room));
+      r.beginGame();
+      r.resolveAnimator();
+      assert.strictEqual(r.anim.id, clients[0].sessionId);
+      const other = await colyseus.createRoom<WerewolfState>("werewolf", MIX);
+      const people: any[] = [];
+      for (let i = 0; i < 5; i++) people.push(await colyseus.connectTo(other));
+      (other as any).beginGame();
+      await people[4].leave(true);
+      await waitFor(() => other.state.phase === "lobby");
+    });
+
+    it("by day only those he lets talk are heard; hands, the debate, passing; he is always heard", async () => {
+      const { r, table, boss, anim, talk, views } = await firstDay();
+      assert.ok(table.every((c) => !talk(c)) && talk(boss));
+      assert.strictEqual(views[1].phaseEndsAt, 0);
+      table[2].send("anim", { do: "hand" });
+      await waitFor(() => views[0].animator.hands.length === 1);
+      anim({ do: "mic", targetId: table[2].sessionId, on: true });
+      await waitFor(() => talk(table[2]));
+      assert.deepStrictEqual(r.anim.hands, []);
+      table[0].send("anim", { do: "mics", on: true }); // (only he can)
+      anim({ do: "seconds", seconds: 30 });
+      anim({ do: "floor", targetId: table[1].sessionId });
+      await waitFor(() => talk(table[1]));
+      assert.ok(!talk(table[0]) && r.anim.endsAt - Date.now() > 25_000);
+      table[1].send("anim", { do: "pass" });
+      await waitFor(() => talk(table[2]) && !talk(table[1]) && r.anim.speaker === table[2].sessionId);
+      anim({ do: "next" });
+      await waitFor(() => r.anim.passing);
+      anim({ do: "next" });
+      await waitFor(() => r.anim.speaker === table[3].sessionId);
+      anim({ do: "mics", on: false });
+      await waitFor(() => table.every((c) => !talk(c)));
+    });
+
+    it("the vote in turn, 3 votes a defence, then the night by itself; a tie puts nobody out", async () => {
+      const { room, r, table, anim, talk } = await firstDay();
+      room.state.mayorId = table[1].sessionId;
+      const [a, mayor, c, d, e, f] = table.map((t) => t.sessionId);
+      anim({ do: "vote", targetId: a });
+      await waitFor(() => r.anim.voter === a);
+      assert.deepStrictEqual(r.anim.order, [c, d, e, f, mayor]);
+      table[2].send("day_vote", { targetId: a }); // (not the usual way)
+      const turn = async (i: number, target: string) => {
+        await waitFor(() => r.anim.voter === table[i].sessionId);
+        table[i].send("anim", { do: "confirm", targetId: target });
+      };
+      await turn(0, f);
+      await turn(2, f);
+      await turn(3, f);
+      await waitFor(() => r.anim.defender === f);
+      assert.ok(talk(table[5]) && !talk(table[0]));
+      assert.strictEqual(room.state.players.get(c)!.votedFor, f);
+      table[5].send("anim", { do: "pass" });
+      await turn(4, c);
+      await turn(5, c);
+      await turn(1, c); // 4 against c (the mayor's counts twice): his own defence
+      await waitFor(() => r.anim.defender === c);
+      table[2].send("anim", { do: "pass" });
+      await waitFor(() => !room.state.players.get(c)!.alive, 6_000);
+      await waitFor(() => room.state.phase === "night" || room.state.phase === "gameover" || room.state.phase === "hunter", 8_000);
+      // Another room: a tie.
+      const two = await firstDay();
+      two.room.state.mayorId = "";
+      const ids = two.table.map((t) => t.sessionId);
+      two.anim({ do: "vote", targetId: ids[0] });
+      for (let i = 0; i < 6; i++) {
+        await waitFor(() => two.r.anim.voter === ids[i]);
+        two.table[i].send("anim", { do: "confirm", targetId: ids[i < 2 ? 0 : i < 4 ? 1 : i] });
+      }
+      await waitFor(() => two.room.state.phase === "night", 6_000);
+      assert.strictEqual([...two.room.state.players.values()].filter((p) => p.alive).length, 6);
+    });
+
+    it("eliminates anyone; a hunter: he says whether he shoots; then the day goes on", async function () {
+      this.timeout(40_000);
+      const { room, r, table, boss, anim, byRole, views } = await firstDay();
+      const villager = byRole("villager"), hunter = byRole("hunter");
+      anim({ do: "seconds", seconds: 300 });
+      const talker = table.find((t) => t !== villager && t !== hunter);
+      anim({ do: "floor", targetId: talker.sessionId });
+      table[0].send("anim", { do: "out", targetId: talker.sessionId }); // (only he can)
+      anim({ do: "out", targetId: villager.sessionId });
+      await waitFor(() => room.state.phase === "reveal");
+      assert.strictEqual(room.state.players.get(villager.sessionId)!.alive, false);
+      await waitFor(() => room.state.phase === "day", 12_000);
+      assert.ok(r.anim.speaker === talker.sessionId && r.anim.endsAt - Date.now() > 250_000); // his time waited
+      anim({ do: "out", targetId: hunter.sessionId });
+      await waitFor(() => views[0].animator.askShot === hunter.sessionId, 12_000);
+      table[0].send("anim", { do: "shot", on: true }); // (only he answers)
+      anim({ do: "shot", on: false });
+      await waitFor(() => room.state.phase === "day", 6_000);
+      assert.ok(r.publicLog.some((e: any) => e.type === "animator_no_shot"));
+      assert.deepStrictEqual([room.state.shooterId, r.pendingShooters.length, room.state.players.get(hunter.sessionId)!.aiming], ["", 0, false]);
+      assert.strictEqual(boss.sessionId, r.anim.id);
+    });
+
+    it("the hunter he put out may shoot", async function () {
+      this.timeout(30_000);
+      const { room, anim, byRole, views, r } = await firstDay();
+      const hunter = byRole("hunter");
+      anim({ do: "out", targetId: hunter.sessionId });
+      await waitFor(() => views[0].animator.askShot === hunter.sessionId, 12_000);
+      anim({ do: "shot", on: true });
+      await waitFor(() => room.state.phase === "hunter" && room.state.shooterId === hunter.sessionId);
+      assert.strictEqual(r.phaseVoiceRightsOf(hunter.sessionId).talk, true); // his last word
+    });
+
+    it("gone a minute, another is elected among the dead; nobody dead: a day as usual", async function () {
+      this.timeout(40_000);
+      ANIM.gone = 200;
+      const { room, r, boss, table, byRole } = await firstDay();
+      await boss.leave(true);
+      await waitFor(() => r.anim === null);
+      assert.ok(room.state.phase === "day" && room.state.phaseEndsAt > Date.now() + 100_000); // two minutes, every mic open
+      assert.strictEqual(r.phaseVoiceRightsOf(table[0].sessionId).talk, true);
+      const villager = byRole("villager");
+      r.kill(villager.sessionId, "wolves");
+      r.revealsPending = 0;
+      r.startDay();
+      assert.strictEqual(room.state.phase, "animator");
+      assert.deepStrictEqual(r.animView().candidates, [villager.sessionId]);
+      const voter = table.find((t) => t !== villager);
+      voter.send("day_vote", { targetId: voter.sessionId }); // (alive: he plays)
+      voter.send("day_vote", { targetId: villager.sessionId });
+      await waitFor(() => room.state.players.get(voter.sessionId)!.votedFor === villager.sessionId);
+      r.resolveAnimator();
+      assert.deepStrictEqual([room.state.phase, r.anim.id, room.state.players.has(villager.sessionId)], ["day", villager.sessionId, true]);
+      assert.deepStrictEqual(r.phaseVoiceRightsOf(villager.sessionId), { talk: true, hear: true });
+      assert.strictEqual(r.inGraveyard(villager.sessionId), false);
+    });
+
+    it("comes back in time: still the animator; the players replace him by a majority, once he's away or not", async () => {
+      ANIM.gone = 1_500;
+      const { room, r, boss, table, views } = await firstDay();
+      await boss.leave(true);
+      await waitFor(() => views[1].animator.connected === false);
+      const back = await colyseus.connectTo(room, { name: "P0", playerId: "device0", spectator: true });
+      back.onMessage("*", () => {});
+      await waitFor(() => r.anim.id === back.sessionId && r.animHere);
+      assert.ok(!r.spectators.has(back.sessionId) && room.state.hostId === back.sessionId);
+      await new Promise((res) => setTimeout(res, 1_700));
+      assert.strictEqual(r.anim.id, back.sessionId);
+      for (const t of table.slice(0, 3)) t.send("anim", { do: "replace" });
+      await waitFor(() => r.anim.against.size === 3);
+      table[0].send("anim", { do: "replace" }); // (taken back)
+      await waitFor(() => r.anim.against.size === 2);
+      for (const t of [table[0], table[3]]) t.send("anim", { do: "replace" }); // 4 of 6
+      await waitFor(() => r.anim === null);
+      assert.ok(r.spectators.has(back.sessionId));
+    });
+
+    it("a player who leaves in the middle of his turn loses it; a game without the setting is as it was", async () => {
+      const { r, table, anim } = await firstDay();
+      anim({ do: "vote", targetId: table[0].sessionId });
+      await waitFor(() => r.anim.voter === table[0].sessionId);
+      await table[0].leave(true);
+      await waitFor(() => r.anim === null || r.anim.voter === table[1].sessionId || r.state.phase === "gameover");
+      assert.strictEqual(r.anim.voter, table[1].sessionId);
+      const plain = await colyseus.createRoom<WerewolfState>("werewolf", ONE_OF_EACH);
+      assert.strictEqual((plain as any).animView(), null);
+      const chat = await colyseus.createRoom<WerewolfState>("werewolf", { ...MIX, chat: true });
+      assert.strictEqual((chat as any).animMode, false); // (nobody speaks in a chat room)
+    });
   });
 
   it("support in a Werewolf room: a muted player's line goes nowhere, support's goes to everyone", async () => {
@@ -802,6 +1044,127 @@ describe("WerewolfRoom", () => {
       await new Promise((res) => setTimeout(res, 80));
       assert.strictEqual(r.greenLeft.get(green.sessionId), 2, never); // refused: no guess spent
     }
+  });
+
+  it("a stolen actor, gunner and servant: the cards left, the two bullets, and he stays a wolf", async function () {
+    this.timeout(60_000);
+    const mix = { ...NO_SPECIALS, wolves: 1, villagers: 1, greenwolf: true, actor: true, gunner: true, servant: true, seer: true, mayor: false };
+    const { room, byRole } = await startGame(mix, 7);
+    const r = room as any;
+    const [green, actor, gunner, seer, villager] = ["greenwolf", "actor", "gunner", "seer", "villager"].map(byRole);
+    const me = green.sessionId;
+    room.state.dayNumber = 2;
+    const guess = async (target: any, role: string) => {
+      r.startGreenWolfStep();
+      const result = green.waitForMessage("green_result");
+      green.send("green_guess", { targetId: target.sessionId, role });
+      return (await result) as any;
+    };
+    // The actor plays a witch's card tonight, two cards left: he is still the actor. The theft takes the cards left, not
+    // the borrowed potions.
+    r.actorCards.set(actor.sessionId, ["fox", "raven"]);
+    r.borrowed.set(actor.sessionId, "actor");
+    r.powers.set(actor.sessionId, "witch");
+    r.potions.set(actor.sessionId, { revive: true, poison: true });
+    assert.strictEqual((await guess(actor, "witch")).right, false);
+    assert.strictEqual((await guess(actor, "actor")).right, true);
+    assert.deepStrictEqual([r.powerOf(me), r.actorCards.get(me), r.potions.has(me)], ["actor", ["fox", "raven"], false]);
+    assert.deepStrictEqual([r.powerOf(actor.sessionId), r.borrowed.has(actor.sessionId)], ["villager", false]);
+
+    // The gunner: his app is told the bullets, and he shoots by day, his green wolf's card shown.
+    r.rob(me, gunner.sessionId);
+    const told = green.waitForMessage("role_assigned");
+    r.sendRole(me);
+    assert.strictEqual(((await told) as any).bullets, 2);
+    room.state.phase = "day";
+    r.dayOpenedAt = 0;
+    green.send("shoot", { targetId: villager.sessionId });
+    await waitFor(() => !room.state.players.get(villager.sessionId)!.alive);
+    assert.strictEqual(room.state.players.get(me)!.revealedRole, "greenwolf");
+
+    // The servant's power, and a dead seer's role taken with it: he stays a wolf, seeing.
+    r.powers.set(me, "servant");
+    r.kill(seer.sessionId, "vote");
+    room.state.phase = "night";
+    room.state.nightStep = "witch_seer";
+    r.awake = new Set([me, "someone"]);
+    const inherited = green.waitForMessage("inherited");
+    green.send("inherit", { targetId: seer.sessionId });
+    await inherited;
+    assert.deepStrictEqual([r.roles.get(me), r.powerOf(me), r.teamOf(me)], ["greenwolf", "seer", "wolves"]);
+  });
+
+  it("a servant taking over a dead actor plays the cards he left; a dead copy counts as the card he was dealt", async () => {
+    const mix = { ...NO_SPECIALS, wolves: 1, villagers: 1, servant: true, actor: true, doubler: true, witch: true, mayor: false };
+    const { room, byRole } = await startGame(mix, 6);
+    const r = room as any;
+    const [servant, actor, doubler, witch] = ["servant", "actor", "doubler", "witch"].map(byRole);
+    const left = (c: any) => room.state.players.get(c.sessionId)!.dealtRole;
+    assert.strictEqual(left(doubler), ""); // (alive: his card's a secret)
+    r.roles.set(doubler.sessionId, "witch"); // he copied the witch
+    r.powers.set(doubler.sessionId, "witch");
+    r.kill(doubler.sessionId, "vote");
+    assert.deepStrictEqual([left(doubler), room.state.players.get(doubler.sessionId)!.revealedRole], ["doubler", "witch"]);
+    r.kill(witch.sessionId, "vote");
+    assert.strictEqual(left(witch), "witch");
+    r.actorCards.set(actor.sessionId, ["fox"]);
+    r.kill(actor.sessionId, "vote");
+    room.state.phase = "night";
+    room.state.nightStep = "witch_seer";
+    r.awake = new Set([servant.sessionId, "someone"]);
+    const inherited = servant.waitForMessage("inherited");
+    servant.send("inherit", { targetId: actor.sessionId });
+    await inherited;
+    assert.deepStrictEqual([r.powerOf(servant.sessionId), r.actorCards.get(servant.sessionId)], ["actor", ["fox"]]);
+  });
+
+  it("bloody mary strikes back at the side that killed her only; nothing when she left or died of love", async function () {
+    this.timeout(90_000);
+    const mix = { ...NO_SPECIALS, wolves: 1, villagers: 2, bloodymary: true, killer: true, hunter: true, mayor: false };
+    const { room, clients, roles, byRole } = await startGame(mix, 6);
+    const r = room as any;
+    const [mary, wolf, killer, hunter] = ["bloodymary", "werewolf", "killer", "hunter"].map((x) => byRole(x).sessionId);
+    const villager = clients.find((_: any, i: number) => roles[i] === "villager").sessionId;
+    /** Killed by [cause] (of [by]): which of the four her hand can reach, the nights after. */
+    const reach = (cause: string, by?: string) => {
+      r.maryFoe.clear();
+      room.state.players.get(mary)!.alive = true;
+      r.kill(mary, cause, {}, by);
+      return { wakes: r.bloodyMaries().includes(mary), hits: [wolf, killer, hunter, villager].filter((t) => r.maryHits(mary, t)) };
+    };
+    assert.deepStrictEqual(reach("wolves", wolf), { wakes: true, hits: [wolf] });
+    assert.deepStrictEqual(reach("killer", killer), { wakes: true, hits: [killer] });
+    assert.deepStrictEqual(reach("vote"), { wakes: true, hits: [hunter, villager] });
+    assert.deepStrictEqual(reach("hunter", hunter), { wakes: true, hits: [hunter, villager] });
+    assert.deepStrictEqual(reach("witch", wolf), { wakes: true, hits: [wolf] }); // (a power a wolf stole)
+    for (const none of ["love", "quit", "timeout", "banned"]) assert.deepStrictEqual(reach(none), { wakes: false, hits: [] });
+    // At night: a villager she points at lives, the wolf who ate her dies.
+    reach("wolves", wolf);
+    r.maryPicks.set(mary, villager);
+    r.resolveNight();
+    assert.strictEqual(room.state.players.get(villager)!.alive, true);
+    r.maryPicks.set(mary, wolf);
+    r.resolveNight();
+    assert.strictEqual(room.state.players.get(wolf)!.alive, false);
+  });
+
+  it("coming back to the game: what he was already told (silenced, in love) comes marked as told again", async () => {
+    const { room, clients } = await startGame({ ...NO_SPECIALS, wolves: 1, villagers: 3, mayor: false }, 4);
+    const r = room as any;
+    const [a, b, c] = clients;
+    r.linkLovers(a.sessionId, b.sessionId);
+    room.state.players.get(a.sessionId)!.silenced = true;
+    r.tellSilenced(a.sessionId);
+    r.lovers = [a.sessionId, b.sessionId];
+    const got: any[] = [];
+    const again = { sessionId: a.sessionId, send: (type: string, m: any) => got.push([type, m?.again === true]) };
+    r.onReconnect(again);
+    assert.deepStrictEqual(got.filter(([t]) => t === "silenced" || t === "lovers"), [["silenced", true], ["lovers", true]]);
+    // Never told (away when it happened): told now, as new.
+    room.state.players.get(c.sessionId)!.silenced = true;
+    const first: any[] = [];
+    r.onReconnect({ sessionId: c.sessionId, send: (type: string, m: any) => first.push([type, m?.again === true]) });
+    assert.deepStrictEqual(first.filter(([t]) => t === "silenced"), [["silenced", false]]);
   });
 
   it("red wolf's pick sleeps through his turn; the white wolf wins alone", async () => {
@@ -2199,7 +2562,7 @@ describe("WerewolfRoom", () => {
   });
 
   it("a host who leaves mid-game: the room keeps his face in the lists, and he's its host again when he comes back", async () => {
-    const { room, clients } = await startGame();
+    const { room, clients } = await startGame({ ...ONE_OF_EACH, wolves: 2, villagers: 0 }); // (the only wolf leaving would end it)
     const host = clients[0];
     const listed = () => (room as any).metadata.host;
     const name = room.state.players.get(host.sessionId)!.name;
@@ -2463,7 +2826,7 @@ describe("WerewolfRoom", () => {
       left, right, leftWolves: left.filter(isWolf).length, rightWolves: right.filter(isWolf).length,
     });
     // Bloody mary died: she wakes with the medium, the loudmouth and the fortune teller.
-    r.kill(mary.sessionId, "vote");
+    r.kill(mary.sessionId, "wolves"); // (the pack: her hand reaches a wolf)
     r.startWitchSeerStep();
     for (const c of [loud, teller, medium, mary]) assert.ok(r.awake.has(c.sessionId));
     const question = mary.waitForMessage("medium_question");
@@ -2581,7 +2944,7 @@ describe("WerewolfRoom", () => {
     r.completeVote(null, [], "vote");
     assert.deepStrictEqual(await sober, { role: hidden });
     assert.strictEqual(r.roles.get(drunk.sessionId), hidden);
-    await waitFor(() => r.privateLogs.get(wolf.sessionId).some((e: any) => e.type === "pack_sick"), 15_000);
+    await waitFor(() => r.privateLogs.get(wolf.sessionId).some((e: any) => e.type === "pack_sick"), 30_000); // (his role may wake first)
     assert.notStrictEqual(room.state.nightStep, "wolves");
   });
 

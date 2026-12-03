@@ -1269,50 +1269,6 @@ export async function freeCoins(idToken: string) {
 }
 
 /** Two players of the same clan. */
-async function sameClan(a: string, b: string) {
-  const client = await db();
-  const [x, y] = await Promise.all([a, b].map((id) => client.collection("users").getOne(id, { fields: "clan" })));
-  return !!x.clan && x.clan === y.clan;
-}
-
-/**
- * An avatar or a frame on sale this week, given to a friend (or someone of my clan) who hasn't it: the giver pays its price, the friend gets it
- * (not worn) and a notice with the giver's few words. VIP Pro's own items aren't on sale, so they can't be given.
- */
-export async function sendGift(idToken: string, to: string, kind: "avatar" | "frame", id: number, note: string) {
-  if (!pb) throw new StoreError("accounts disabled");
-  const { uid } = await signedIn(idToken);
-  const week = storeNow(plans.store);
-  const item = (kind === "avatar" ? week.avatars : week.frames).find((x) => x.id === id);
-  if (!item) throw new StoreError("not on sale");
-  if (to === uid || !((await isFriendOfAny(uid, [to])) || (await sameClan(uid, to)))) throw new StoreError("not a friend");
-  const owned = kind === "avatar" ? "avatars" : "frames";
-  // Both records, one write at a time for each player; the lower uid locked first, so two friends giving each other
-  // at once never wait on each other.
-  const [first, second] = [uid, to].sort();
-  return forPlayer(first, () =>
-    forPlayer(second, async () => {
-      const client = await db();
-      const giver = await client.collection("users").getOne(uid, { fields: `${item.currency},name,username,avatar` });
-      const friend = await client.collection("users").getOne(to, { fields: owned });
-      const has: number[] = Array.isArray(friend[owned]) ? friend[owned] : [];
-      if (has.includes(id) || (kind === "avatar" && FREE_AVATARS.includes(id))) throw new StoreError("owned");
-      if (!(Number(giver[item.currency]) >= item.amount)) throw new StoreError("funds");
-      const name = giver.name || giver.username || "?";
-      const batch = client.createBatch();
-      batch.collection("users").update(uid, { [`${item.currency}-`]: item.amount });
-      ledger(batch, uid, item.currency === "coins" ? -item.amount : 0, item.currency === "diamonds" ? -item.amount : 0, "gift", `to:${to} ${kind} ${id}`);
-      batch.collection("users").update(to, { [owned]: [...has, id] });
-      batch.collection("notices").create({
-        user: to, kind: "gift", text: `A gift from ${name}`,
-        data: { from: uid, name, avatar: giver.avatar ?? 0, kind, id, note: note.slice(0, 60) },
-      });
-      await batch.send();
-      return { [item.currency]: Number(giver[item.currency]) - item.amount };
-    }),
-  );
-}
-
 /** Buys an avatar on sale this week: its price in coins or diamonds is taken if the player has it; then it's worn. */
 export async function buyAvatar(idToken: string, id: number) {
   if (!AVATARS[id]) throw new StoreError("unknown");
@@ -1486,6 +1442,7 @@ export type ProfileChanges = { username?: unknown; name?: unknown; avatar?: unkn
 const USERNAME = /^[a-z0-9_]{3,16}$/;
 const NAME = /^[A-Za-z0-9_]{3,16}$/; // a display name: the username's characters, in any case
 const NAME_EVERY_MS = 24 * 60 * 60_000;
+const PRO_NAME_EVERY_MS = 60 * 60_000; // a VIP Pro's
 export const parseDate = (d: unknown) => (d ? Date.parse(String(d).replace(" ", "T")) : NaN);
 
 /** A new player's first username and name (none: his username), checked before his account is made with them. */
@@ -1499,7 +1456,7 @@ function firstProfile(changes: ProfileChanges) {
 
 /**
  * What a player changes on his own profile (POST /api/profile): his name (3 to 16 letters, digits or _,
- * once per 24 hours), the avatar and frame he wears (free or owned ones), and his username once, if he has
+ * once per 24 hours, a VIP Pro once an hour), the avatar and frame he wears (free or owned ones), and his username once, if he has
  * none yet (a new player setting up his account; that first name doesn't count as a change). A new player's
  * account is made here, with his username and name (an e-mail login's once its e-mail is checked).
  */
@@ -1528,7 +1485,7 @@ export async function updateProfile(idToken: string, changes: ProfileChanges) {
       const name = text(changes.name, "name");
       if (!NAME.test(name) || hasBadWord(name, settings().badWords)) throw new ProfileError("name", 400); // (the owner's bad words)
       if (name !== user.name) {
-        if (!settingUp && Date.now() - parseDate(user.nameChangedAt) < NAME_EVERY_MS) throw new ProfileError("too soon", 409);
+        if (!settingUp && Date.now() - parseDate(user.nameChangedAt) < (user.vipPro === true ? PRO_NAME_EVERY_MS : NAME_EVERY_MS)) throw new ProfileError("too soon", 409);
         update.name = name;
         if (!settingUp) update.nameChangedAt = new Date().toISOString();
       }

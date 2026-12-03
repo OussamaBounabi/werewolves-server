@@ -15,7 +15,7 @@ import * as adminTools from "../src/admin.js";
 import { avatarIds, frameIds } from "../src/avatars.js";
 import { dayKey, weekKey } from "../src/missions.js";
 import { cleanEvents, cleanMissionPlan, cleanSettings, cleanStorePlan, cleanTiers } from "../src/plans.js";
-import { appClosed, appOpened, enterRoom, leaveRoom, presenceSaved } from "../src/presence.js";
+import { appClosed, appOpened, enterRoom, leaveRoom, presenceSaved, roommates } from "../src/presence.js";
 import { vanishChats } from "../src/chat.js";
 import * as groups from "../src/groups.js";
 import * as flames from "../src/flames.js";
@@ -263,6 +263,11 @@ describe("PocketBase", function () {
       await assert.rejects(accounts.updateProfile(p.idToken, { username: "other_name" }), /username set/);
       await admin.collection("users").update(p.id, { nameChangedAt: new Date(Date.now() - 25 * 3600_000).toISOString() });
       assert.strictEqual((await accounts.updateProfile(p.idToken, { name: "Third" })).name, "Third");
+      // A VIP Pro: every hour.
+      await admin.collection("users").update(p.id, { vipPro: true, nameChangedAt: new Date(Date.now() - 50 * 60_000).toISOString() });
+      await assert.rejects(accounts.updateProfile(p.idToken, { name: "Fourth" }), /too soon/);
+      await admin.collection("users").update(p.id, { nameChangedAt: new Date(Date.now() - 61 * 60_000).toISOString() });
+      assert.strictEqual((await accounts.updateProfile(p.idToken, { name: "Fourth" })).name, "Fourth");
       // A new player's first username and name (that name isn't a change): his account is made with them.
       const g = firebaseToken({ uid: "GamerFirebaseUid000000000001", email: "gamer@test.local", provider: "google.com", emailVerified: true });
       await assert.rejects(accounts.updateProfile(g, { username: p.username }), /taken/);
@@ -356,9 +361,8 @@ describe("PocketBase", function () {
       assert.deepStrictEqual((await user(p.id)).wheel, { day: dayKey(), used: 1 });
     });
 
-    it("sells coin packs for diamonds, gives the store's free coins once a day, gifts to friends only", async () => {
-      const p = await player(), friend = await player(), stranger = await player();
-      await befriend(p, friend);
+    it("sells coin packs for diamonds, gives the store's free coins once a day", async () => {
+      const p = await player();
       await admin.collection("users").update(p.id, { coins: 0, diamonds: 60 });
       assert.deepStrictEqual(await accounts.buyCoins(p.idToken, 0), accounts.COIN_PACKS[0]);
       await assert.rejects(accounts.buyCoins(p.idToken, 0), /funds/);
@@ -367,24 +371,6 @@ describe("PocketBase", function () {
       await accounts.freeCoins(p.idToken);
       await assert.rejects(accounts.freeCoins(p.idToken), /not claimable/);
       assert.strictEqual((await user(p.id)).coins, 5000 + accounts.FREE_COINS);
-      // A gift: the giver pays, the friend has it and is told; once only, to friends only.
-      await admin.collection("users").update(p.id, { coins: 10_000, diamonds: 1000 });
-      await assert.rejects(accounts.sendGift(p.idToken, stranger.id, "avatar", 101, ""), /not a friend/);
-      await accounts.sendGift(p.idToken, friend.id, "avatar", 101, "for you");
-      await assert.rejects(accounts.sendGift(p.idToken, friend.id, "avatar", 101, ""), /owned/);
-      await assert.rejects(accounts.sendGift(p.idToken, friend.id, "avatar", 9999, ""), /not on sale/);
-      const f = await user(friend.id);
-      assert.ok(f.avatars.includes(101));
-      assert.ok((await user(p.id)).coins < 10_000);
-      const [notice] = await friend.pb.collection("notices").getFullList({ filter: 'kind = "gift"' });
-      assert.deepStrictEqual([notice.data.from, notice.data.kind, notice.data.id, notice.data.note], [p.id, "avatar", 101, "for you"]);
-      // Two friends giving each other at once: both go through.
-      await admin.collection("users").update(friend.id, { coins: 10_000, diamonds: 1000 });
-      await Promise.all([
-        accounts.sendGift(p.idToken, friend.id, "frame", 2, ""),
-        accounts.sendGift(friend.idToken, p.id, "frame", 2, ""),
-      ]);
-      assert.deepStrictEqual([(await user(p.id)).frames, (await user(friend.id)).frames], [[2], [2]]);
     });
 
     it("pays an achievement once its goal is reached, once only", async () => {
@@ -448,6 +434,9 @@ describe("PocketBase", function () {
       await assert.rejects(clans.payFromClan(lead.idToken, b.id, 0, 0), /invalid/);
       const stranger = await player();
       await assert.rejects(clans.payFromClan(lead.idToken, stranger.id, 1, 0), /invalid/);
+      await assert.rejects(clans.payFromClan(lead.idToken, [b.id, stranger.id], 1, 0), /invalid/);
+      await assert.rejects(clans.payFromClan(lead.idToken, [], 1, 0), /invalid/);
+      await assert.rejects(clans.payFromClan(lead.idToken, [lead.id, b.id], 401, 0), /funds/); // (800 in it: not enough for both)
       await clans.payFromClan(lead.idToken, b.id, 300, 2);
       assert.strictEqual((await user(b.id)).coins - bCoins, 300);
       assert.deepStrictEqual([(await admin.collection("clans").getOne(id)).coins, (await admin.collection("clans").getOne(id)).diamonds], [500, 3]);
@@ -1285,6 +1274,74 @@ describe("PocketBase", function () {
       await soon(async () => (await state(id)) === "ended");
       for (const p of [a, b, c]) leaveRoom(p.id, room);
       await presenceSaved();
+    });
+
+    it("the clan's wallet: the same to every member at once (more than one lot), one line in its history", async () => {
+      const people: Player[] = [];
+      for (let i = 0; i < 22; i++) people.push(await player());
+      const row = await admin.collection("clans").create({ name: `Pay ${++seq}`, tag: `P${seq % 100}`, shape: "shield", color: 0, join: "open", minLevel: 1, members: 22, coins: 230, diamonds: 22 });
+      for (const [i, p] of people.entries()) {
+        await admin.collection("clan_members").create({ clan: row.id, user: p.id, role: i === 0 ? "leader" : "member" });
+        await admin.collection("users").update(p.id, { clan: row.id, coins: 0, diamonds: 0 });
+      }
+      const ids = people.map((p) => p.id);
+      await assert.rejects(clans.payFromClan(people[0].idToken, ids, 11, 0), /funds/); // (242: 230 in it)
+      assert.deepStrictEqual((await user(ids[5])).coins, 0);
+      await clans.payFromClan(people[0].idToken, ids, 10, 1);
+      for (const id of ids) assert.deepStrictEqual([(await user(id)).coins, (await user(id)).diamonds], [10, 1]);
+      const clan = await admin.collection("clans").getOne(row.id);
+      assert.deepStrictEqual([clan.coins, clan.diamonds], [10, 0]);
+      const lines = await people[3].pb.collection("clan_wallet").getFullList();
+      assert.deepStrictEqual(lines.map((w) => [w.kind, w.coins, w.diamonds, w.players, w.user]), [["pay", -220, -22, 22, ""]]);
+    });
+
+    it("clan and group chats: nothing written while someone of it is in my game room (anti-cheat)", async () => {
+      const [a, b, c] = [await player(), await player(), await player()];
+      for (const [x, y] of [[a, b], [a, c]] as [Player, Player][]) await befriend(x, y);
+      const row = await admin.collection("clans").create({ name: `Same ${++seq}`, tag: `S${seq % 100}`, shape: "shield", color: 0, join: "open", minLevel: 1, members: 3, pro: true });
+      for (const p of [a, b, c]) {
+        await admin.collection("clan_members").create({ clan: row.id, user: p.id, role: p === a ? "leader" : "member" });
+        await admin.collection("users").update(p.id, { clan: row.id });
+      }
+      const { id: group } = await groups.createGroup(a.idToken, { name: "Same", members: [b.id] });
+      const seat = (await b.pb.collection("group_members").getFullList({ filter: `user = "${b.id}"` }))[0];
+      await b.pb.collection("group_members").update(seat.id, { invited: false });
+      const say = (p: Player) => p.pb.collection("clan_messages").create({ clan: row.id, user: p.id, kind: "text", text: "hi" });
+      const tell = (p: Player) => p.pb.collection("group_messages").create({ group, from: p.id, type: "text", text: "hi" });
+      const media = await admin.collection("flame_media").create({ from: a.id, kind: "photo", media: new File([new Uint8Array([1])], "a.jpg") });
+      const flame = () => flames.sendFlame(a.idToken, { media: media.id, to: [], groups: [group], text: "Flame" });
+      const room = `clan-${a.id}`;
+      for (const p of [a, b, c]) await say(p);
+      for (const p of [a, b]) await tell(p);
+      // A clanmate alone in a room, or in another one: he writes.
+      enterRoom(a.id, "uno", room);
+      enterRoom(b.id, "uno", `${room}2`);
+      await presenceSaved();
+      for (const p of [a, b, c]) await say(p);
+      for (const p of [a, b]) await tell(p);
+      // c (of the clan, not of the group) comes into a's room: the clan's chat is off for both, not the group's.
+      enterRoom(c.id, "uno", room);
+      await presenceSaved();
+      assert.deepStrictEqual(roommates(a.id), [c.id]);
+      for (const p of [a, c]) await refused(say(p));
+      await assert.rejects(pro.announce(a.idToken, "psst"), /same_room/);
+      await assert.rejects(pro.newPoll(a.idToken, "Who?", ["me", "you"]), /same_room/);
+      await assert.rejects(clans.pinClan(a.idToken, "psst"), /same_room/);
+      await say(b);
+      for (const p of [a, b]) await tell(p);
+      await flame();
+      // b too: the group's as well.
+      leaveRoom(b.id, `${room}2`);
+      enterRoom(b.id, "uno", room);
+      await presenceSaved();
+      for (const p of [a, b, c]) await refused(say(p));
+      for (const p of [a, b]) await refused(tell(p));
+      await assert.rejects(flame(), /same_room/);
+      // Out of it: they write again.
+      for (const p of [a, b, c]) leaveRoom(p.id, room);
+      await presenceSaved();
+      for (const p of [a, b, c]) await say(p);
+      for (const p of [a, b]) await tell(p);
     });
 
     it("takes one report per reporter and target, never about oneself, and lets no player read them", async () => {

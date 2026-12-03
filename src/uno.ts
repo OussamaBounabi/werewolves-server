@@ -72,24 +72,56 @@ export function botChallenges(level: BotLevel, cards: number, rnd = Math.random)
 /**
  * A bot's card, or null (it draws). Easy: any card that goes. Normal: its own colors first, the heavy cards first,
  * the wilds kept for last. Hard: as normal, but when the next player is close to winning, it hits him first (+2, +4,
- * skip, reverse). A hand swap only when another holds fewer cards than it would ([fewestOther]).
+ * skip, reverse). A hand swap: as the last card (it wins), when another holds no more cards than it would give
+ * ([fewestOther]), or to be rid of one of two (they'd never go otherwise; but a lone swap is never handed to an
+ * opponent: it always goes). 2 vs 2 ([partner]: his partner's hand): the card and color his partner can follow with
+ * too, the hand nearest to its end first; his partner about to go out, the opponent in between skipped if it may.
+ * [only]: the card just drawn, or nothing.
  */
 export function botMove(
-  o: { level: BotLevel; hand: string[]; top: string; color: Color; pending: number; nextCards: number; fewestOther?: number },
+  o: {
+    level: BotLevel; hand: string[]; top: string; color: Color; pending: number; nextCards: number; fewestOther?: number;
+    partner?: string[]; stacking?: boolean; only?: string;
+  },
   rnd = Math.random,
 ) {
-  const worthSwapping = (o.fewestOther ?? Infinity) < o.hand.length - 1;
-  const ok = o.hand.filter((c) => canPlay(c, o.top, o.color, o.pending) && (kindOf(c) !== "swap" || worthSwapping));
+  const without = (card: string) => {
+    const rest = [...o.hand];
+    rest.splice(rest.indexOf(card), 1);
+    return rest;
+  };
+  const isSwap = (c: string) => kindOf(c) === "swap";
+  const n = o.hand.length;
+  const worthSwapping =
+    n === 1 || (o.fewestOther ?? Infinity) < n || (o.hand.filter(isSwap).length > 1 && (n > 2 || !!o.partner));
+  // Alone, a hand of nothing but swaps is a dead end: a swap goes first, then.
+  const deadEnd = (c: string) => !o.partner && n > 2 && without(c).every(isSwap);
+  const ok = (o.only ? [o.only] : o.hand).filter(
+    (c) => canPlay(c, o.top, o.color, o.pending) && (isSwap(c) ? worthSwapping : !deadEnd(c)),
+  );
   if (ok.length === 0) return null;
-  let card: string;
-  if (o.level === "easy") card = ok[Math.floor(rnd() * ok.length)];
-  else {
-    const attack = (c: string) => ["draw2", "draw4", "skip", "skip2", "target2", "rev"].includes(kindOf(c));
-    const rank = (c: string) =>
-      (o.level === "hard" && o.nextCards <= 2 && attack(c) ? 1000 : 0) + (isWild(c) ? -100 : 0) + points(c);
-    card = [...ok].sort((a, b) => rank(b) - rank(a))[0];
+  if (o.level === "easy") {
+    const card = ok[Math.floor(rnd() * ok.length)];
+    return { card, color: isWild(card) ? bestColor(without(card), rnd) : undefined };
   }
-  const rest = [...o.hand];
-  rest.splice(rest.indexOf(card), 1);
-  return { card, color: isWild(card) ? bestColor(rest, rnd) : undefined };
+  const attack = (c: string) => ["draw2", "draw4", "skip", "skip2", "target2", "rev"].includes(kindOf(c));
+  const score = (c: string, color: Color) => {
+    const base = (o.level === "hard" && o.nextCards <= 2 && attack(c) ? 1000 : 0) + (isWild(c) ? -100 : 0) + points(c);
+    const mate = o.partner;
+    if (!mate) return base;
+    const k = kindOf(c);
+    const share = (hand: string[]) => hand.filter((x) => canPlay(x, c, color)).length / Math.max(1, hand.length);
+    const out = mate.length === 1 && share(mate) === 1;
+    if (k === "skip2") return base - (out ? 2000 : 20); // (his partner's turn is skipped too)
+    const opponentSkipped = k === "skip" || k === "draw4" || (k === "draw2" && !o.stacking);
+    return base + (out ? (opponentSkipped ? 2000 : 300) : 0) + (60 * share(mate)) / mate.length + (60 * share(without(c))) / n;
+  };
+  const moves = ok.flatMap((card) => {
+    if (!isWild(card)) return [{ card, color: undefined as Color | undefined, score: score(card, colorOf(card) as Color) }];
+    const mine = bestColor(without(card), rnd);
+    const colors = o.partner ? [mine, ...COLORS.filter((c) => c !== mine)] : [mine];
+    return colors.map((color) => ({ card, color: color as Color | undefined, score: score(card, color) }));
+  });
+  const { card, color } = moves.sort((a, b) => b.score - a.score)[0];
+  return { card, color };
 }

@@ -15,7 +15,7 @@ import {
   setGroupAdmin,
 } from "./groups.js";
 import { addStaffPhone } from "./staffPush.js";
-import { blockedAmong } from "./accounts.js";
+import { blockedAmong, signedIn } from "./accounts.js";
 import { addClanEvent, announce as clanAnnounce, buyClanItem, deleteClanEvent, newPoll, pinSecond, sponsorClan, stopSponsoring, votePoll, wearClanItem, wearClanPack } from "./clanPro.js";
 import {
   defineServer,
@@ -46,7 +46,7 @@ import { MimicRoom } from "./rooms/MimicRoom.js";
 import { ChessAnalysisRoom } from "./rooms/ChessAnalysisRoom.js";
 import { ClanLoungeRoom } from "./rooms/ClanLoungeRoom.js";
 import { kickFromApp, PresenceRoom } from "./rooms/PresenceRoom.js";
-import { onlineCount, roomsOf, whereIs } from "./presence.js";
+import { onlineCount, roommates, roomsOf, whereIs } from "./presence.js";
 import { todayNow } from "./metrics.js";
 import express from "express";
 import { fileURLToPath } from "node:url";
@@ -54,7 +54,7 @@ import { catalog, legends, playerInfo } from "./guess.js";
 import {
   adminAccounts, adminBan, adminBans, adminNotice, adminPlayer, adminReports, adminRole, adminStats, announce, AuthError, BanError, settings,
   type Staff,
-  buyAvatar, buyCoins, buyFrame, claimAchievement, pushClanLine, setNotify, claimDaily, claimMission, ClaimError, currentPlans, exchangeToken, grantVip, isAdmin, PRO_KICKS, ProfileError, pushMessage, freeCoins, savePushToken, sendGift, spinWheel,
+  buyAvatar, buyCoins, buyFrame, claimAchievement, pushClanLine, setNotify, claimDaily, claimMission, ClaimError, currentPlans, exchangeToken, grantVip, isAdmin, PRO_KICKS, ProfileError, pushMessage, freeCoins, savePushToken, spinWheel,
   savePlan, StoreError, supportMedia, supportReply, supportThread, supportThreads, updateProfile, VIP_DIAMONDS, type ProfileChanges,
 } from "./accounts.js";
 import { AVATARS, FRAMES, FREE_AVATARS } from "./avatars.js";
@@ -258,7 +258,7 @@ const server = defineServer({
           ["room", (t, b) => shareRoom(t, b.roomId, b.game, b.joined === true)],
           ["rooms", (t, b) => openRooms(t, b.ids)], // which of these rooms still are
           ["react", (t, b) => reactClanLine(t, String(b.id ?? ""), String(b.emoji ?? ""))],
-          ["pay", (t, b) => payFromClan(t, String(b.user ?? ""), b.coins, b.diamonds)], // the leader, from the clan's wallet
+          ["pay", (t, b) => payFromClan(t, b.users ?? b.user, b.coins, b.diamonds)], // the leader, from the clan's wallet
           ["give", (t, b) => giveToClan(t, b.coins, b.diamonds)], // any member, into the clan's wallet
           ["sponsor", (t) => sponsorClan(t)],
           ["unsponsor", (t) => stopSponsoring(t)],
@@ -273,6 +273,7 @@ const server = defineServer({
           ["eventdel", (t, b) => deleteClanEvent(t, String(b.id ?? ""))],
           ["line", (t, b) => pushClanLine(t, String(b.id ?? ""))], // a line just written: to the others' phones
           ["notify", (t, b) => setNotify(t, b)], // my clan notifications on or off
+          ["roommates", async (t) => ({ uids: roommates((await signedIn(t)).uid) })], // (the chats I can't write in now)
         ] as [string, (token: string, body: Record<string, unknown>) => Promise<unknown>][]
       ).map(([name, run]) => [
         `api_clan_${name}`,
@@ -410,19 +411,6 @@ const server = defineServer({
         c.auth?.account ? [{ uid: c.auth.account.uid, name: c.auth.account.name }] : []);
       try {
         return { names: await blockedAmong(token, players) };
-      } catch (e) {
-        throw ctx.error(statusFor(e), { error: (e as Error).message });
-      }
-    }),
-    // A gift to a friend (Authorization: Bearer <ID token>, body { to, kind: "avatar" | "frame", id, note }).
-    api_gift: createEndpoint("/api/gift", { method: "POST" }, async (ctx) => {
-      const token = bearer(ctx);
-      const { to, kind, id, note } = (ctx.body ?? {}) as { to?: unknown; kind?: unknown; id?: unknown; note?: unknown };
-      if (!token || typeof to !== "string" || (kind !== "avatar" && kind !== "frame") || !Number.isInteger(id)) {
-        throw ctx.error(400, { error: "missing token, friend or item" });
-      }
-      try {
-        return await sendGift(token, to, kind, id as number, typeof note === "string" ? note : "");
       } catch (e) {
         throw ctx.error(statusFor(e), { error: (e as Error).message });
       }

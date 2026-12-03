@@ -85,6 +85,19 @@ export async function insist(send: () => Promise<unknown>, wanted: () => boolean
 /** The last rights asked for each player of a voice room: a change still being tried again gives way to a newer one. */
 const wantedRights = new Map<string, VoiceRights>();
 
+/** The change being sent for each player: the next one waits for it (two at once could land the wrong way round). */
+const sending = new Map<string, Promise<void>>();
+
+/** [send], after whatever is still being sent under [key]. */
+export function inOrder(key: string, send: () => Promise<void>) {
+  const now = (sending.get(key) ?? Promise.resolve()).then(send).finally(() => {
+    if (sending.get(key) === tail) sending.delete(key);
+  });
+  const tail = now.catch(() => {});
+  sending.set(key, tail);
+  return now;
+}
+
 /**
  * Changes a connected player's rights (the phase changed, he died…). Not connected yet: nothing to do. A change the
  * voice server didn't take is sent again: lost, it leaves a player without his mic and without sound until he
@@ -95,7 +108,9 @@ export async function setVoiceRights(roomId: string, identity: string, rights: V
   const player = `${roomId}/${identity}`;
   wantedRights.set(player, rights);
   const permission = { canPublish: mic(roomId, identity, rights.talk), canSubscribe: rights.hear, canPublishData: false };
-  await insist(() => rooms.updateParticipant(voiceRoom(roomId), identity, { permission }), () => wantedRights.get(player) === rights);
+  await inOrder(player, () =>
+    insist(() => rooms.updateParticipant(voiceRoom(roomId), identity, { permission }), () => wantedRights.get(player) === rights),
+  );
   if (wantedRights.get(player) === rights) wantedRights.delete(player);
 }
 

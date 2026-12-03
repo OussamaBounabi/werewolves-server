@@ -6,6 +6,7 @@ import {
 } from "./accounts.js";
 import { refreshPro } from "./clanPro.js";
 import { weekKey } from "./missions.js";
+import { roommates } from "./presence.js";
 import { hasBadWord, prizeFor, type ChestPlan } from "./plans.js";
 
 /**
@@ -77,6 +78,14 @@ export async function myMembership(client: PocketBase, uid: string): Promise<Mem
   const m = await memberOf(client, uid);
   if (!m) throw new ClanError("not in a clan");
   return m;
+}
+
+/** Anti-cheat: he writes nothing to his clan while a clanmate is in his game room (the chat's own rule: pb_migrations). */
+export async function notWithClanmates(client: PocketBase, me: Member) {
+  const here = new Set(roommates(me.user));
+  if (here.size === 0) return;
+  const members = await client.collection("clan_members").getFullList({ filter: client.filter("clan = {:clan}", { clan: me.clan }), fields: "user" });
+  if (members.some((m) => here.has(m.user))) throw new ClanError("same_room");
 }
 
 /** He may join a clan now: in none, and not left one less than 24 hours ago. */
@@ -356,6 +365,7 @@ export async function pinClan(idToken: string, text: unknown) {
   const client = await db();
   const me = await myMembership(client, uid);
   if (!may(me.role, "pin")) throw new ClanError("not allowed");
+  await notWithClanmates(client, me);
   await client.collection("clans").update(me.clan, { pinned: line });
   return { ok: true };
 }
@@ -475,32 +485,48 @@ export async function giveToClan(idToken: string, coinsIn: unknown, diamondsIn: 
 }
 
 /**
- * The leader gives a member (himself too) coins and diamonds from the clan's wallet. Every member sees it in the wallet's
- * history; the player is told.
+ * The leader gives members (himself too) the same coins and diamonds each, from the clan's wallet: one, or any of them at
+ * once ([players]); not enough for all, nobody gets anything. Every member sees it in the wallet's history (one line:
+ * to whom, or to how many); each is told.
  */
-export async function payFromClan(idToken: string, player: string, coinsIn: unknown, diamondsIn: unknown) {
+export async function payFromClan(idToken: string, playersIn: unknown, coinsIn: unknown, diamondsIn: unknown) {
   const coins = Number(coinsIn ?? 0), diamonds = Number(diamondsIn ?? 0);
   const fine = (n: number) => Number.isInteger(n) && n >= 0 && n <= WALLET_MAX;
   if (!fine(coins) || !fine(diamonds) || coins + diamonds === 0) throw new ClanError("invalid");
+  const players = [...new Set((Array.isArray(playersIn) ? playersIn : [playersIn]).map(String))];
   const { uid } = await signedIn(idToken);
   const client = await db();
   const me = await myMembership(client, uid);
   if (me.role !== "leader") throw new ClanError("not allowed");
   return forClan(me.clan, async () => {
     const clan = await client.collection("clans").getOne(me.clan, { fields: "name,tag,coins,diamonds" });
-    if (coins > (Number(clan.coins) || 0) || diamonds > (Number(clan.diamonds) || 0)) throw new ClanError("funds");
-    const target = await memberOf(client, player);
-    if (target?.clan !== me.clan) throw new ClanError("invalid");
-    const batch = client.createBatch(); // ("coins+" in a batch: see sell)
-    batch.collection("clans").update(me.clan, { "coins-": coins, "diamonds-": diamonds });
-    batch.collection("users").update(player, { "coins+": coins, "diamonds+": diamonds });
-    batch.collection("clan_wallet").create({ clan: me.clan, kind: "pay", coins: -coins, diamonds: -diamonds, user: player });
-    ledger(batch, player, coins, diamonds, "clan", `from ${clan.tag}'s wallet`);
-    batch.collection("notices").create({
-      user: player, kind: "clanPay", text: `${clan.name}: +${coins} coins, +${diamonds} diamonds`, data: { clan: clan.name, tag: clan.tag, coins, diamonds },
-    });
-    await batch.send();
-    void pushToUsers([player], {
+    const total = { coins: coins * players.length, diamonds: diamonds * players.length };
+    if (total.coins > (Number(clan.coins) || 0) || total.diamonds > (Number(clan.diamonds) || 0)) throw new ClanError("funds");
+    const members = new Set(
+      (await client.collection("clan_members").getFullList({ filter: client.filter("clan = {:clan}", { clan: me.clan }), fields: "user" })).map((m) => m.user),
+    );
+    if (players.length === 0 || players.some((player) => !members.has(player))) throw new ClanError("invalid");
+    // (a batch takes 100 writes: 20 members at a time, each lot taken from the wallet with what it gives)
+    for (let i = 0; i < players.length; i += 20) {
+      const lot = players.slice(i, i + 20);
+      const batch = client.createBatch(); // ("coins+" in a batch: see sell)
+      batch.collection("clans").update(me.clan, { "coins-": coins * lot.length, "diamonds-": diamonds * lot.length });
+      if (i === 0) {
+        batch.collection("clan_wallet").create({
+          clan: me.clan, kind: "pay", coins: -total.coins, diamonds: -total.diamonds,
+          ...(players.length === 1 ? { user: players[0] } : { players: players.length }),
+        });
+      }
+      for (const player of lot) {
+        batch.collection("users").update(player, { "coins+": coins, "diamonds+": diamonds });
+        ledger(batch, player, coins, diamonds, "clan", `from ${clan.tag}'s wallet`);
+        batch.collection("notices").create({
+          user: player, kind: "clanPay", text: `${clan.name}: +${coins} coins, +${diamonds} diamonds`, data: { clan: clan.name, tag: clan.tag, coins, diamonds },
+        });
+      }
+      await batch.send();
+    }
+    void pushToUsers(players, {
       sender: CLAN_SENDER, title: `[${clan.tag}] ${clan.name}`, body: [coins && `+${coins} 🪙`, diamonds && `+${diamonds} 💎`].filter(Boolean).join(" "),
     }).catch(() => {});
     return { ok: true };

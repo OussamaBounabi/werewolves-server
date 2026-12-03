@@ -61,6 +61,12 @@ export function leaveRoom(uid: string, roomId: string) {
 /** The rooms he is in now, as a player or a spectator. */
 export const roomsOf = (uid: string) => [...(rooms.get(uid)?.keys() ?? [])];
 
+/** Who is in a game room with him now (players and spectators). */
+export function roommates(uid: string) {
+  const mine = new Set(roomsOf(uid));
+  return [...rooms].filter(([other, its]) => other !== uid && [...its.keys()].some((id) => mine.has(id))).map(([other]) => other);
+}
+
 /** How many people have the app open right now (in a game or not): the home screen shows it. */
 export function onlineCount() {
   return new Set([...apps.keys(), ...rooms.keys()]).size;

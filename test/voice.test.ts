@@ -1,6 +1,6 @@
 import assert from "assert";
 
-import { insist } from "../src/voice.js";
+import { inOrder, insist } from "../src/voice.js";
 
 /** A call to the voice server that fails with each of [errors] in turn, then goes through. Counts its tries. */
 function flaky(...errors: string[]) {
@@ -33,6 +33,19 @@ describe("a change of voice rights", () => {
     const call = flaky("twirp error unknown: participant does not exist", "fetch failed");
     await insist(call.send, () => true, 5, 1);
     assert.strictEqual(call.tries, 1);
+  });
+
+  it("waits for the one before it, even a slow or failed one (off then on always ends on)", async () => {
+    const landed: string[] = [];
+    const slow = inOrder("room/me", async () => {
+      await new Promise((r) => setTimeout(r, 30));
+      landed.push("off");
+      throw new Error("lost");
+    }).catch(() => {});
+    const quick = inOrder("room/me", async () => void landed.push("on"));
+    await inOrder("room/other", async () => void landed.push("other"));
+    await Promise.all([slow, quick]);
+    assert.deepStrictEqual(landed, ["other", "off", "on"]);
   });
 
   it("gives way to a newer change", async () => {

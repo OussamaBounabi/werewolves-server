@@ -155,6 +155,41 @@ describe("ImposterRoom", () => {
     room.disconnect();
   });
 
+  it("the imposters know each other; nobody else does", async () => {
+    const { room, players } = await game(5, { imposters: 2 });
+    const ids = room.seats.filter((s: any) => s.imposter).map((s: any) => s.id);
+    for (const p of players) assert.deepStrictEqual(p.state.mates, p.state.card.imposter ? ids : []);
+    room.disconnect();
+  });
+
+  it("the host's most players: the room is full there; never fewer than are in it", async () => {
+    const room: any = await colyseus.createRoom("imposter", { maxPlayers: 4 });
+    assert.deepStrictEqual([room.maxPlayers, room.metadata.maxPlayers], [4, 4]);
+    const join = async () => (await colyseus.connectTo(room)).onMessage("imposter", () => {});
+    for (let i = 0; i < 4; i++) await join();
+    await assert.rejects(join, /full/);
+    room.applySettings({ maxPlayers: 3 });
+    room.applySettings({ maxPlayers: 13 });
+    assert.strictEqual(room.maxPlayers, 4);
+    room.applySettings({ maxPlayers: 5 });
+    await join();
+    room.disconnect();
+  });
+
+  it("the last imposter out: not sent to the graveyard's voice once the game is over", async () => {
+    const { room, players } = await game(3, { mode: "elimination" });
+    let sent = 0;
+    Object.defineProperty(room, "voiceOn", { get: () => true, configurable: true });
+    for (const p of players) p.client.onMessage("voice_grave", () => sent++);
+    room.votedOut = imposterOf(players)[0].state.me;
+    room.afterGuess(false); // (out and, in the same moment, the game over)
+    assert.strictEqual(room.phase, "result");
+    await new Promise((r) => setTimeout(r, 200));
+    assert.strictEqual(sent, 0);
+    Object.defineProperty(room, "voiceOn", { get: () => false, configurable: true });
+    room.disconnect();
+  });
+
   it("two imposters need five players", async () => {
     const room: any = await colyseus.createRoom("imposter", { imposters: 2 });
     let error = "";

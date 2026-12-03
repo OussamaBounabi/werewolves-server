@@ -14,6 +14,7 @@ export const PlayerState = schema({
   silenced: t.boolean().default(false), // the black wolf's victim, for the day: no voice, no vote, can't be voted
   voteBonus: t.number().default(0), // today: +2 from the raven, −2 from the owl (everyone sees it)
   infectedShown: t.boolean().default(false), // everyone knows he was infected (revealed by death or the trickster)
+  dealtRole: t.string().default(""), // set when he dies: the card he was dealt (a copy's, a theft's victim…), off the app's list of roles left
   aiming: t.boolean().default(false), // dead with something left to do (a hunter's shot, a mayor's successor): the app still shows him standing
 });
 export type PlayerState = SchemaType<typeof PlayerState>;

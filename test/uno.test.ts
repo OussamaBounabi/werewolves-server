@@ -40,7 +40,32 @@ describe("uno cards", () => {
     assert.ok(canPlay("b-draw2", "w-draw2", "y", 2));
     // A swap only when another holds fewer cards than it would.
     const swap = (fewestOther: number) => botMove({ level: "normal", hand: ["w-swap", "g-3", "g-4", "g-5"], top: "r-1", color: "r", pending: 0, nextCards: 5, fewestOther });
-    assert.deepStrictEqual([swap(2)?.card, swap(3)], ["w-swap", null]);
+    assert.deepStrictEqual([swap(2)?.card, swap(3)?.card, swap(4)], ["w-swap", "w-swap", null]);
+  });
+
+  it("bots and hand swaps: the last one is played (it wins); two of them never make it draw on and on", () => {
+    const at = (hand: string[], more = {}) =>
+      botMove({ level: "normal", hand, top: "r-1", color: "r", pending: 0, nextCards: 5, fewestOther: 5, ...more });
+    assert.strictEqual(at(["w-swap"])?.card, "w-swap");
+    assert.strictEqual(at(["w-swap", "r-4"])?.card, "r-4", "the swap kept for last");
+    assert.strictEqual(at(["w-swap", "w-swap"]), null, "played now, it would hand him a card that always goes: one card drawn first");
+    assert.strictEqual(at(["w-swap", "w-swap", "g-3"])?.card, "w-swap");
+    assert.strictEqual(at(["w-swap", "w-swap", "r-3"])?.card, "w-swap", "not down to two swaps again");
+    assert.strictEqual(at(["w-swap", "w-swap", "r-3"], { only: "r-3" }), null, "(the card just drawn)");
+    assert.strictEqual(at(["w-swap", "w-swap"], { partner: ["b-1", "b-2", "b-3"] })?.card, "w-swap", "2 vs 2: his partner goes out with the other");
+  });
+
+  it("2 vs 2: a bot plays for its partner's hand too", () => {
+    const at = (hand: string[], partner?: string[], more = {}) =>
+      botMove({ level: "normal", hand, top: "r-9", color: "r", pending: 0, nextCards: 5, fewestOther: 5, partner, ...more });
+    const hand = ["r-8", "r-2", "g-9", "y-4", "y-6"];
+    assert.strictEqual(at(hand)?.card, "g-9", "alone: the heaviest");
+    assert.strictEqual(at(hand, ["r-5"])?.card, "r-8", "his partner's last card is red");
+    assert.strictEqual(at(["r-skip", "r-draw2", "g-9", "y-1"], ["g-4"])?.card, "g-9");
+    assert.strictEqual(at(["r-8", "r-skip", "y-1", "y-2"], ["r-4"])?.card, "r-skip", "the opponent skipped: his partner is out at once");
+    assert.deepStrictEqual(at(["w-wild", "y-1", "y-2", "y-3"], ["b-4"]), { card: "w-wild", color: "b" }, "the color his partner goes out with");
+    assert.deepStrictEqual(at(["w-wild", "y-1", "b-3", "b-4"], ["g-4", "g-5", "g-6", "y-2", "y-3", "y-8"])?.color, "b", "nearer to the end: his own hand");
+    assert.strictEqual(at(["w-skip2", "w-wild", "y-1"], ["b-4"], { level: "hard" })?.card, "w-wild", "never his partner's turn skipped when he can go out");
   });
 
   it("bots: normal keeps its wild for last; hard hits a player about to win", () => {
@@ -353,6 +378,36 @@ describe("UnoRoom", () => {
     assert.strictEqual(room.history[room.history.length - 1].points, 55, "5 + 50, not my partner's 9");
     assert.deepStrictEqual(room.seats.map((s: any) => s.score), [55, 0, 55, 0]);
     await host.leave();
+  });
+
+  it("the host changes the players' places before the start (two of them, or all shuffled); nobody else, never after", async () => {
+    const room: any = await colyseus.createRoom("uno", { maxPlayers: 4 });
+    const host = await colyseus.connectTo(room);
+    const other = await colyseus.connectTo(room);
+    for (const c of [host, other]) ["uno", "uno_fx", "uno_error"].forEach((m) => c.onMessage(m, () => {}));
+    for (let i = 0; i < 2; i++) host.send("add_bot", { level: "hard" });
+    while (room.seats.length < 4) await wait(5);
+    const ids = () => room.seats.map((s: any) => s.id);
+    const [a, b, c, d] = ids();
+    other.send("swap_seats", { a, b: d });
+    other.send("shuffle_seats");
+    host.send("swap_seats", { a, b: "nobody" });
+    await wait(60);
+    assert.deepStrictEqual(ids(), [a, b, c, d]);
+    host.send("swap_seats", { a: b, b: d });
+    await wait(60);
+    assert.deepStrictEqual(ids(), [a, d, c, b]);
+    host.send("shuffle_seats");
+    await wait(60);
+    assert.deepStrictEqual(ids().sort(), [a, b, c, d].sort());
+    host.send("start_game");
+    while (room.phase !== "playing") await wait(5);
+    const now = ids();
+    host.send("swap_seats", { a, b });
+    host.send("shuffle_seats");
+    await wait(60);
+    assert.deepStrictEqual(ids(), now);
+    await Promise.all([host.leave(), other.leave()]);
   });
 
   it("UNO: forgotten, caught, two cards; pressed in time, safe", async () => {

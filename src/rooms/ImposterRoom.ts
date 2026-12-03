@@ -24,7 +24,7 @@ type Meta = {
   host: string; hostAvatar: number; hostFrame: number; hostVip: string; roomName: string; roomStyle: string; roomType: string; chat: boolean; started: boolean;
   players: number; maxPlayers: number; spectators: number;
 };
-type Settings = { roomType?: string; imposters?: number; category?: string; categories?: string[]; talk?: number; mode?: string };
+type Settings = { roomType?: string; imposters?: number; category?: string; categories?: string[]; talk?: number; mode?: string; maxPlayers?: number };
 type JoinOptions = Settings & { admin?: boolean; name?: string; playerId?: string; idToken?: string; spectator?: boolean };
 type Seat = {
   id: string;
@@ -69,6 +69,7 @@ export class ImposterRoom extends Room<{ metadata: Meta }> {
   private imposters = 1;
   private categories: string[] = []; // the host's picks among CATEGORIES; none = any
   private talkSeconds = 180;
+  private maxPlayers = MAX_SEATS;
   private mode: "single" | "elimination" = "single";
   private seats: Seat[] = [];
   private members = new Map<string, string>(); // sessionId → account uid (friends rooms)
@@ -158,7 +159,7 @@ export class ImposterRoom extends Room<{ metadata: Meta }> {
       if (this.spectators.size >= MAX_SPECTATORS) throw new ServerError(4409, "full");
     } else {
       if (this.phase !== "lobby") throw new ServerError(4409, "started");
-      if (this.seats.length >= MAX_SEATS) throw new ServerError(4409, "full");
+      if (this.seats.length >= this.maxPlayers) throw new ServerError(4409, "full");
     }
     if (this.roomType !== "public" && this.seats.length > 0) {
       const ok =
@@ -224,7 +225,7 @@ export class ImposterRoom extends Room<{ metadata: Meta }> {
   private handleSit(client: Client) {
     const options = this.spectators.get(this.idOf(client));
     if (this.phase !== "lobby" || !options) return;
-    if (this.seats.length >= MAX_SEATS) return "full";
+    if (this.seats.length >= this.maxPlayers) return "full";
     this.spectators.delete(this.idOf(client));
     this.addSeat(client, options);
     this.voice(this.seat(this.idOf(client))!, true);
@@ -335,7 +336,7 @@ export class ImposterRoom extends Room<{ metadata: Meta }> {
   private async sendGrave(client: Client | undefined) {
     if (!this.voiceOn || !client) return;
     const access = await voiceToken(this.roomId, this.idOf(client), this.voiceName(client), { talk: true, hear: true }, true);
-    client.send("voice_grave", access);
+    if (this.inGraveyard(this.idOf(client))) client.send("voice_grave", access); // (the game may have ended meanwhile)
   }
 
   // ---- the waiting room ----
@@ -346,6 +347,8 @@ export class ImposterRoom extends Room<{ metadata: Meta }> {
     if (Number.isInteger(n) && n >= 1 && n <= 4) this.imposters = n;
     if (s.category === "random" || CATEGORIES.includes(s.category as string)) this.categories = s.category === "random" ? [] : [s.category as string]; // (apps before 1.0.22: one)
     if (Array.isArray(s.categories)) this.categories = CATEGORIES.filter((c) => s.categories!.includes(c));
+    const max = Number(s.maxPlayers); // (never fewer than are here)
+    if (Number.isInteger(max) && max >= Math.max(MIN_PLAYERS, this.seats.length) && max <= MAX_SEATS) this.maxPlayers = max;
     if (TALK_OPTIONS.includes(Number(s.talk))) this.talkSeconds = Number(s.talk);
     if (s.mode === "single" || s.mode === "elimination") this.mode = s.mode;
     this.updateListing();
@@ -567,6 +570,7 @@ export class ImposterRoom extends Room<{ metadata: Meta }> {
     if (this.phase !== "result" || this.idOf(client) !== this.hostId) return;
     this.seats = this.seats.filter((s) => !s.left);
     for (const s of this.seats) Object.assign(s, { imposter: false, out: false, seen: false, wantsVote: false, vote: null });
+    for (const s of this.seats) this.voice(s, true); // (again, should the game's end not have reached him)
     this.word = null;
     this.phase = "lobby";
     this.updateListing();
@@ -605,7 +609,7 @@ export class ImposterRoom extends Room<{ metadata: Meta }> {
       chat: this.chatOnly,
         started: this.phase !== "lobby",
         players: this.seats.length,
-        maxPlayers: MAX_SEATS,
+        maxPlayers: this.maxPlayers,
         spectators: this.spectators.size,
       },
     });
@@ -635,6 +639,7 @@ export class ImposterRoom extends Room<{ metadata: Meta }> {
       category: this.categories.length === 1 ? this.categories[0] : "random", // (apps before 1.0.22)
       categories: this.categories,
       talk: this.talkSeconds,
+      maxPlayers: this.maxPlayers,
       mode: this.mode,
       seats: this.seats.map((s) => ({
         id: s.id, name: s.name, uid: s.uid, avatar: s.avatar, frame: s.frame, vip: s.vip ?? "", connected: s.connected, bot: "",
@@ -661,6 +666,8 @@ export class ImposterRoom extends Room<{ metadata: Meta }> {
         ...table,
         me: this.idOf(client),
         card: playing ? (me.imposter ? { imposter: true } : { imposter: false, word }) : null,
+        // The imposters know each other.
+        mates: playing && me.imposter ? this.seats.filter((s) => s.imposter).map((s) => s.id) : [],
         myVote: me?.vote ?? null,
         // The caught imposter's last chance: the category's words.
         options: this.phase === "guess" && me?.id === this.votedOut && this.word ? wordsOf(this.word.cat) : [],

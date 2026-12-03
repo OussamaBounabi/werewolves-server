@@ -1,7 +1,7 @@
 import type { Room } from "colyseus";
 import { db, dzDay, maybe, parseDate, pbDate, pushToUsers, settings, signedIn } from "./accounts.js";
 import { CLAN_PACKS, CLAN_SLOTS, clanPriceOf, slotOf } from "./clanItems.js";
-import { CLAN_SENDER, ClanError, forClan, memberOf, may, myMembership } from "./clans.js";
+import { CLAN_SENDER, ClanError, forClan, memberOf, may, myMembership, notWithClanmates } from "./clans.js";
 import { hasBadWord } from "./plans.js";
 
 /**
@@ -207,6 +207,7 @@ export async function pinSecond(idToken: string, text: unknown) {
   const { uid } = await signedIn(idToken);
   const { client, me } = await myProClan(uid);
   if (!may(me.role, "pin")) throw new ClanError("not allowed");
+  await notWithClanmates(client, me);
   await client.collection("clans").update(me.clan, { pinned2: clean(text, 200) });
   return { ok: true };
 }
@@ -219,6 +220,7 @@ export async function announce(idToken: string, textIn: unknown) {
   const client = await db();
   const me = await myMembership(client, uid);
   if (!may(me.role, "pin")) throw new ClanError("not allowed");
+  await notWithClanmates(client, me);
   return forClan(me.clan, async () => {
     const clan = await client.collection("clans").getOne(me.clan, { fields: "pro,name,tag,announcedOn" });
     if (clan.pro !== true) throw new ClanError("not pro");
@@ -238,8 +240,9 @@ export async function newPoll(idToken: string, question: unknown, answers: unkno
   const options = (Array.isArray(answers) ? answers : []).map((a) => clean(a, 60)).filter(Boolean).slice(0, 6);
   if (!q || options.length < 2) throw new ClanError("invalid");
   const { uid } = await signedIn(idToken);
-  const { me } = await myProClan(uid);
+  const { client, me } = await myProClan(uid);
   if (!may(me.role, "pin")) throw new ClanError("not allowed");
+  await notWithClanmates(client, me);
   await line({ clan: me.clan, user: uid, kind: "poll", text: q, data: { options, votes: {} } });
   return { ok: true };
 }
@@ -271,6 +274,7 @@ export async function addClanEvent(idToken: string, titleIn: unknown, atIn: unkn
   const { uid } = await signedIn(idToken);
   const { client, me } = await myProClan(uid);
   if (!may(me.role, "pin")) throw new ClanError("not allowed");
+  await notWithClanmates(client, me);
   const ahead = client.filter("clan = {:clan} && at >= {:now}", { clan: me.clan, now: pbDate(Date.now()) });
   if ((await client.collection("clan_events").getList(1, 1, { filter: ahead, fields: "id" })).totalItems >= MAX_EVENTS) throw new ClanError("full");
   await client.collection("clan_events").create({ clan: me.clan, title, at: pbDate(at), by: uid });

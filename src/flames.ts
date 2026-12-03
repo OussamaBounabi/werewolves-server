@@ -2,6 +2,7 @@ import type PocketBase from "pocketbase";
 import type { RecordModel } from "pocketbase";
 
 import { db, dzDay, forPlayer, maybe, pbDate, pushToUsers, settings, signedIn } from "./accounts.js";
+import { roommates } from "./presence.js";
 
 /**
  * Flames (the Chat tab, 2026-11-13): a photo or a 15-second video sent to friends and groups, seen twice (opened, then
@@ -53,6 +54,12 @@ export async function sendFlame(idToken: string, body: Record<string, unknown>) 
   const friends = Array.isArray(body.to) ? [...new Set(body.to.filter((x): x is string => typeof x === "string"))] : [];
   const groups = Array.isArray(body.groups) ? [...new Set(body.groups.filter((x): x is string => typeof x === "string"))] : [];
   if (friends.length + groups.length === 0 || friends.length + groups.length > 100) throw new FlameError("invalid");
+  // Anti-cheat: nothing to a group with someone of it in his game room (as its messages).
+  const here = new Set(roommates(uid));
+  for (const group of here.size ? groups : []) {
+    const members = await client.collection("group_members").getFullList({ filter: client.filter("group = {:g} && invited = false", { g: group }), fields: "user" });
+    if (members.some((m) => here.has(m.user))) throw new FlameError("same_room");
+  }
   const sent: string[] = [];
   for (const to of friends) {
     const pair = client.filter("user = {:a} && friend = {:b}", { a: uid, b: to });
