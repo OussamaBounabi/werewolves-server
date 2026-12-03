@@ -1308,7 +1308,7 @@ describe("PocketBase", function () {
       await b.pb.collection("group_members").update(seat.id, { invited: false });
       const say = (p: Player) => p.pb.collection("clan_messages").create({ clan: row.id, user: p.id, kind: "text", text: "hi" });
       const tell = (p: Player) => p.pb.collection("group_messages").create({ group, from: p.id, type: "text", text: "hi" });
-      const media = await admin.collection("flame_media").create({ from: a.id, kind: "photo", media: new File([new Uint8Array([1])], "a.jpg") });
+      const media = await admin.collection("flame_media").create({ from: a.id, kind: "photo", media: new File([new Uint8Array([0xff, 0xd8, 0xff, 0xe0, ...new Array(500).fill(0)])], "a.jpg", { type: "image/jpeg" }) });
       const flame = () => flames.sendFlame(a.idToken, { media: media.id, to: [], groups: [group], text: "Flame" });
       const room = `clan-${a.id}`;
       for (const p of [a, b, c]) await say(p);
