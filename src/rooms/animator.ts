@@ -13,6 +13,10 @@ export const ANIM = {
 };
 /** The debate's length per player he may set, in seconds (0: until he moves on, or the player passes). */
 export const ANIM_SECONDS = [0, 15, 30, 45, 60, 90, 120, 180, 240, 300];
+/** Each voter's time (0: until he confirms, or the animator moves on). */
+export const ANIM_VOTE_SECONDS = [0, 5, 10, 30];
+/** A defence's length (0: until he passes, or the animator stops him). */
+export const ANIM_DEFENCE_SECONDS = [0, 30, 60, 120, 180, 300];
 const DEFENCE_VOTES = 3;
 
 export interface AnimatorTable {
@@ -30,6 +34,8 @@ export interface AnimatorTable {
   vote(voter: string, target: string): void;
   /** The votes against him so far (the mayor's counts twice). */
   tally(id: string): number;
+  /** Three votes give a defence (not in the mayor's election). */
+  defends(): boolean;
   /** Everyone has voted. */
   voteOver(): void;
   after(ms: number, then: () => void): { clear(): void };
@@ -46,6 +52,9 @@ export class Animator {
   passing = false; // "next" pressed once
   order: string[] = []; // who comes after (the debate's, or the vote's)
   seconds = 60;
+  voteSeconds = 5;
+  defenceSeconds = 0;
+  reverse = false; // the turns go the other way round the table
   against = new Set<string>(); // who wants another animator
   private picked = ""; // the voter's choice, not confirmed
   private defended = new Set<string>(); // one defence a vote
@@ -59,8 +68,11 @@ export class Animator {
   }
 
   view() {
-    const { stage, hands, speaker, voter, defender, endsAt, passing, order, seconds } = this;
-    return { stage, open: [...this.open], hands, speaker, voter, defender, endsAt, passing, order, seconds, against: [...this.against] };
+    const { stage, hands, speaker, voter, defender, endsAt, passing, order, seconds, voteSeconds, defenceSeconds, reverse } = this;
+    return {
+      stage, open: [...this.open], hands, speaker, voter, defender, endsAt, passing, order, seconds, voteSeconds, defenceSeconds,
+      reverse, against: [...this.against],
+    };
   }
 
   /** A new day: everyone quiet, nobody's turn. */
@@ -93,7 +105,7 @@ export class Animator {
     this.left = 0;
     this.refresh();
     if ((this.speaker || this.voter || this.defender) !== was) return; // (gone: the next one's turn has begun)
-    if (this.voter) this.run(ANIM.vote, () => this.cast(this.picked));
+    if (this.voter) this.runFor(this.voteSeconds, () => this.cast(this.picked));
     else if (this.speaker && left) this.run(left, () => this.advance());
     else if (this.defender && left) this.run(left, () => this.endDefence());
   }
@@ -149,7 +161,7 @@ export class Animator {
   /** The debate is [id]'s, then, round the table, the others' (each in turn when there's a length, else at "next"). */
   floor(id: string) {
     if (this.stage !== "talk") return;
-    this.order = round(this.table.living(), id).slice(1);
+    this.order = round(this.table.living(), id, this.reverse).slice(1);
     this.speak(id);
   }
 
@@ -174,8 +186,10 @@ export class Animator {
     }
   }
 
-  /** "Next": whoever is talking has 10 seconds left; pressed again, none. */
+  /** "Next": whoever is talking has 10 seconds left; pressed again, none. In the vote: the voter's turn is over (what he
+   *  tapped counts). */
   next() {
+    if (this.voter) return this.cast(this.picked);
     const done = () => (this.defender ? this.endDefence() : this.advance());
     if (!this.speaker && !this.defender) return this.stage === "talk" ? this.advance() : undefined;
     if (this.passing) return done();
@@ -204,7 +218,7 @@ export class Animator {
     this.table.clearVotes();
     this.defended.clear();
     this.stage = "vote";
-    const voters = round(this.table.voters(), from), mayor = this.table.mayor();
+    const voters = round(this.table.voters(), from, this.reverse), mayor = this.table.mayor();
     this.order = [...voters.filter((id) => id !== mayor), ...voters.filter((id) => id === mayor)];
     this.nextVoter();
   }
@@ -217,7 +231,7 @@ export class Animator {
       const id = this.order.shift()!;
       if (!this.table.mayVote(id)) continue;
       this.voter = id;
-      return this.run(ANIM.vote, () => this.cast(this.picked));
+      return this.runFor(this.voteSeconds, () => this.cast(this.picked));
     }
     this.stage = "talk";
     this.table.voteOver();
@@ -238,13 +252,25 @@ export class Animator {
     if (!target || !this.table.mayBeVoted(target)) return this.nextVoter(); // (an empty vote)
     this.table.vote(voter, target);
     // Three votes: he defends himself, once, as long as he likes.
-    if (this.defended.has(target) || this.table.tally(target) < DEFENCE_VOTES || !this.table.mayTalk(target)) return this.nextVoter();
+    const defence = this.table.defends() && !this.defended.has(target) && this.table.tally(target) >= DEFENCE_VOTES;
+    if (!defence || !this.table.mayTalk(target)) return this.nextVoter();
     this.defended.add(target);
     this.voter = this.picked = "";
     this.endsAt = 0;
     this.passing = false;
     this.stage = "defence";
     this.defender = target;
+    this.runFor(this.defenceSeconds, () => this.endDefence());
+  }
+
+  /** Started by mistake: no vote; the debate goes on. */
+  cancelVote() {
+    if (this.stage === "talk") return;
+    this.close();
+    this.order = [];
+    this.defended.clear();
+    this.stage = "talk";
+    this.table.clearVotes();
   }
 
   private endDefence() {
@@ -254,6 +280,13 @@ export class Animator {
     this.nextVoter();
   }
 
+  /** [then] in [seconds] (none: whenever it comes). */
+  private runFor(seconds: number, then: () => void) {
+    this.timer?.clear();
+    this.endsAt = 0;
+    if (seconds > 0) this.run(seconds * 1000, then);
+  }
+
   private run(ms: number, then: () => void) {
     this.timer?.clear();
     this.endsAt = Date.now() + ms;
@@ -261,8 +294,9 @@ export class Animator {
   }
 }
 
-/** [ids] from [first] on, round the table. */
-function round(ids: string[], first: string) {
+/** [ids] from [first] on, round the table ([reverse]: the other way). */
+function round(list: string[], first: string, reverse = false) {
+  const ids = reverse ? [...list].reverse() : list;
   const at = Math.max(0, ids.indexOf(first));
   return [...ids.slice(at), ...ids.slice(0, at)];
 }

@@ -92,7 +92,7 @@ describe("WerewolfRoom", () => {
       await waitFor(() => [...room.state.players.values()].every((p) => p.votedFor === boss.sessionId));
       r.resolveAnimator();
       const opened = room.state.phase;
-      if (opened === "mayor") r.resolveMayor();
+      if (opened === "mayor") r.resolveMayor(); // (the animator's own debate: its test below)
       r.startDay();
       await waitFor(() => views[1]?.phase === "day" && views[0]?.animator?.id === boss.sessionId);
       const table = clients.slice(1);
@@ -124,8 +124,8 @@ describe("WerewolfRoom", () => {
       const id = clients[2].sessionId;
       assert.deepStrictEqual([room.state.phase, r.anim.id, r.roles.size], ["mayor", id, 4]);
       assert.ok(!room.state.players.has(id) && !r.roles.has(id));
-      assert.ok(room.state.phaseEndsAt - Date.now() > 110_000); // (the days have no length: two minutes to elect the mayor)
-      assert.deepStrictEqual(r.phaseVoiceRightsOf(clients[0].sessionId), { talk: true, hear: true }); // as always
+      assert.strictEqual(room.state.phaseEndsAt, 0); // (the mayor's debate is his: no length)
+      assert.deepStrictEqual(r.phaseVoiceRightsOf(clients[0].sessionId), { talk: false, hear: true }); // (his debate: until he opens the mic)
       clients[0].send("day_vote", { targetId: id });
       clients[2].send("day_vote", { targetId: clients[0].sessionId }); // (no vote of his own)
       await new Promise((res) => setTimeout(res, 100));
@@ -134,6 +134,57 @@ describe("WerewolfRoom", () => {
       assert.strictEqual(room.state.phase, "night");
       assert.deepStrictEqual(r.phaseVoiceRightsOf(id), { talk: false, hear: false }); // the night is nobody's but the players'
       assert.deepStrictEqual([room.metadata.players], [5]);
+    });
+
+    it("the mayor's debate is his too: mics, then the vote one after another (no defence); then the night", async () => {
+      const room = await colyseus.createRoom<WerewolfState>("werewolf", { ...MIX, animatorSees: true });
+      const r = room as any;
+      const clients: any[] = [];
+      for (let i = 0; i < 6; i++) clients.push(await colyseus.connectTo(room));
+      let eye: any = null;
+      for (const c of clients) c.onMessage("*", () => {});
+      clients[0].onMessage("anim_eye", (e: any) => (eye = e));
+      r.beginGame();
+      for (const c of clients) c.send("day_vote", { targetId: clients[0].sessionId });
+      await waitFor(() => [...room.state.players.values()].every((p) => p.votedFor === clients[0].sessionId));
+      r.resolveAnimator();
+      assert.deepStrictEqual([room.state.phase, room.state.phaseEndsAt], ["mayor", 0]); // no time: his debate
+      const table = clients.slice(1), ids = table.map((c) => c.sessionId);
+      assert.ok(table.every((c) => !r.phaseVoiceRightsOf(c.sessionId).talk));
+      table[0].send("day_vote", { targetId: ids[1] }); // (not the usual way)
+      clients[0].send("anim", { do: "mic", targetId: ids[2], on: true });
+      await waitFor(() => r.phaseVoiceRightsOf(ids[2]).talk);
+      // He sees every card (the room's setting): the roles, the pack.
+      await waitFor(() => eye !== null);
+      assert.deepStrictEqual(Object.keys(eye.roles).sort(), [...ids].sort());
+      assert.deepStrictEqual(eye.pack, r.packIds());
+      clients[0].send("anim", { do: "reverse", on: true });
+      clients[0].send("anim", { do: "voteSeconds", seconds: 0 });
+      clients[0].send("anim", { do: "vote", targetId: ids[1] });
+      await waitFor(() => r.anim.voter === ids[1]);
+      assert.deepStrictEqual(r.anim.order, [ids[0], ids[4], ids[3], ids[2]]);
+      for (const i of [1, 0, 4, 3, 2]) {
+        await waitFor(() => r.anim.voter === ids[i]);
+        table[i].send("anim", { do: "confirm", targetId: ids[4] });
+      }
+      await waitFor(() => room.state.phase === "night");
+      assert.strictEqual(room.state.mayorId, ids[4]); // (five votes: no defence in an election)
+    });
+
+    it("a vote cancelled; without the setting he sees no card", async () => {
+      const { r, table, anim, clients } = await firstDay();
+      let eye = false;
+      clients[0].onMessage("anim_eye", () => (eye = true));
+      anim({ do: "vote", targetId: table[0].sessionId });
+      await waitFor(() => r.anim.voter === table[0].sessionId);
+      table[0].send("anim", { do: "confirm", targetId: table[1].sessionId });
+      await waitFor(() => r.anim.voter === table[1].sessionId);
+      anim({ do: "cancel" });
+      await waitFor(() => r.anim.stage === "talk");
+      assert.ok([...r.state.players.values()].every((p: any) => !p.votedFor));
+      assert.strictEqual(r.state.phase, "day");
+      await new Promise((res) => setTimeout(res, 200));
+      assert.strictEqual(eye, false);
     });
 
     it("needs one more player; nobody voted: the host; too few left: back to the waiting room", async () => {

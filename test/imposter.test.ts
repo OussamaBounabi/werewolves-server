@@ -162,6 +162,13 @@ describe("ImposterRoom", () => {
     room.disconnect();
   });
 
+  it("the room may hide the imposters from each other", async () => {
+    const { room, players } = await game(5, { imposters: 2, know: false });
+    for (const p of players) assert.deepStrictEqual(p.state.mates, []);
+    assert.strictEqual(players[0].state.know, false);
+    room.disconnect();
+  });
+
   it("the host's most players: the room is full there; never fewer than are in it", async () => {
     const room: any = await colyseus.createRoom("imposter", { maxPlayers: 4 });
     assert.deepStrictEqual([room.maxPlayers, room.metadata.maxPlayers], [4, 4]);

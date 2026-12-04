@@ -24,7 +24,7 @@ type Meta = {
   host: string; hostAvatar: number; hostFrame: number; hostVip: string; roomName: string; roomStyle: string; roomType: string; chat: boolean; started: boolean;
   players: number; maxPlayers: number; spectators: number;
 };
-type Settings = { roomType?: string; imposters?: number; category?: string; categories?: string[]; talk?: number; mode?: string; maxPlayers?: number };
+type Settings = { roomType?: string; imposters?: number; category?: string; categories?: string[]; talk?: number; mode?: string; maxPlayers?: number; know?: boolean };
 type JoinOptions = Settings & { admin?: boolean; name?: string; playerId?: string; idToken?: string; spectator?: boolean };
 type Seat = {
   id: string;
@@ -67,6 +67,7 @@ export class ImposterRoom extends Room<{ metadata: Meta }> {
   private hostId = "";
   private roomType = "public";
   private imposters = 1;
+  private know = true; // the imposters know each other (a room setting)
   private categories: string[] = []; // the host's picks among CATEGORIES; none = any
   private talkSeconds = 180;
   private maxPlayers = MAX_SEATS;
@@ -351,6 +352,7 @@ export class ImposterRoom extends Room<{ metadata: Meta }> {
     if (Number.isInteger(max) && max >= Math.max(MIN_PLAYERS, this.seats.length) && max <= MAX_SEATS) this.maxPlayers = max;
     if (TALK_OPTIONS.includes(Number(s.talk))) this.talkSeconds = Number(s.talk);
     if (s.mode === "single" || s.mode === "elimination") this.mode = s.mode;
+    if (typeof s.know === "boolean") this.know = s.know;
     this.updateListing();
   }
 
@@ -641,6 +643,7 @@ export class ImposterRoom extends Room<{ metadata: Meta }> {
       talk: this.talkSeconds,
       maxPlayers: this.maxPlayers,
       mode: this.mode,
+      know: this.know,
       seats: this.seats.map((s) => ({
         id: s.id, name: s.name, uid: s.uid, avatar: s.avatar, frame: s.frame, vip: s.vip ?? "", connected: s.connected, bot: "",
         out: s.out, left: s.left, seen: s.seen, wantsVote: s.wantsVote, voted: s.vote !== null,
@@ -666,8 +669,8 @@ export class ImposterRoom extends Room<{ metadata: Meta }> {
         ...table,
         me: this.idOf(client),
         card: playing ? (me.imposter ? { imposter: true } : { imposter: false, word }) : null,
-        // The imposters know each other.
-        mates: playing && me.imposter ? this.seats.filter((s) => s.imposter).map((s) => s.id) : [],
+        // The imposters know each other (unless the room says not).
+        mates: playing && me.imposter && this.know ? this.seats.filter((s) => s.imposter).map((s) => s.id) : [],
         myVote: me?.vote ?? null,
         // The caught imposter's last chance: the category's words.
         options: this.phase === "guess" && me?.id === this.votedOut && this.word ? wordsOf(this.word.cat) : [],

@@ -5,6 +5,7 @@ import { ANIM, Animator, type AnimatorTable } from "../src/rooms/animator.js";
 function table() {
   const t = {
     alive: ["a", "b", "c", "d", "e"],
+    defends: true,
     quiet: new Set<string>(),
     votes: new Map<string, string>(),
     over: 0,
@@ -20,6 +21,7 @@ function table() {
     clearVotes: () => t.votes.clear(),
     vote: (voter, target) => void t.votes.set(voter, target),
     tally: (id) => [...t.votes].reduce((n, [v, x]) => n + (x === id ? (v === "b" ? 2 : 1) : 0), 0),
+    defends: () => t.defends,
     voteOver: () => void t.over++,
     after: (ms, then) => {
       const timer = { ms, then };
@@ -140,6 +142,54 @@ describe("the animator", () => {
     assert.deepStrictEqual([a.stage, a.defender, t.over], ["defence", "c", 1]);
     a.pass("c");
     assert.deepStrictEqual([a.stage, t.over], ["talk", 2]);
+  });
+
+  it("his times: no limit to a vote (next ends it), ten seconds; a defence's length", () => {
+    const { t, a, ring } = table();
+    a.voteSeconds = 0;
+    a.startVote("a");
+    assert.deepStrictEqual([a.voter, a.endsAt, t.timers.length], ["a", 0, 0]); // (as long as he takes)
+    a.pick("a", "c");
+    a.next(); // the animator moves on: what he tapped counts
+    assert.deepStrictEqual([t.votes.get("a"), a.voter], ["c", "c"]);
+    a.next(); // nothing tapped: an empty vote
+    assert.deepStrictEqual([t.votes.has("c"), a.voter], [false, "d"]);
+    a.voteSeconds = 10;
+    a.confirm("d", "c");
+    assert.deepStrictEqual([a.voter, t.timers[0].ms], ["e", 10_000]);
+    a.defenceSeconds = 60;
+    a.confirm("e", "c"); // (c: three)
+    assert.deepStrictEqual([a.defender, t.timers[0].ms], ["c", 60_000]);
+    ring(); // his time is up
+    assert.deepStrictEqual([a.stage, a.voter], ["vote", "b"]);
+  });
+
+  it("a vote started by mistake: cancelled, nothing kept, the debate goes on", () => {
+    const { t, a } = table();
+    a.startVote("a");
+    a.confirm("a", "c");
+    a.cancelVote();
+    assert.deepStrictEqual([a.stage, a.voter, a.order, t.votes.size, t.timers.length, t.over], ["talk", "", [], 0, 0, 0]);
+    a.floor("b");
+    assert.strictEqual(a.speaker, "b");
+  });
+
+  it("the other way round the table: from b, then a; the mayor still last", () => {
+    const { a } = table();
+    a.reverse = true;
+    a.seconds = 0;
+    a.floor("b");
+    assert.deepStrictEqual(a.order, ["a", "e", "d", "c"]);
+    a.startVote("d"); // (the one talking stops)
+    assert.deepStrictEqual([a.speaker, a.voter, a.order], ["", "d", ["c", "a", "e", "b"]]);
+  });
+
+  it("the mayor's election: no defence, however many votes", () => {
+    const { t, a } = table();
+    t.defends = false;
+    a.startVote("a");
+    for (const v of ["a", "c", "d", "e", "b"]) a.confirm(v, "c");
+    assert.deepStrictEqual([a.stage, a.defender, t.over], ["talk", "", 1]);
   });
 
   it("a death or a shot: the turn waits, then goes on with those still there", () => {
