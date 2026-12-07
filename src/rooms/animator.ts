@@ -1,6 +1,7 @@
 /**
  * The animator's day in a Werewolf room (a room setting): who may talk, whose turn it is to debate, and the vote, one
- * player after another. The room keeps the rules (who lives, who votes, what a vote does): see [AnimatorTable].
+ * player after another; and the mayor's election (who runs, their debate, the vote between them). The room keeps the
+ * rules (who lives, who votes, what a vote does): see [AnimatorTable].
  */
 
 /** Its times, in ms (tests shorten them). */
@@ -10,6 +11,8 @@ export const ANIM = {
   pass: 10_000, // "next": the one speaking has this long left
   gone: 60_000, // he's away: waited for, then another is elected
   shot: 15_000, // does the hunter he put out shoot? (no answer: yes)
+  hand: 5_000, // a raised hand: raised again only after this long
+  after: 5_000, // the vote is over: the night comes by itself after this long
 };
 /** The debate's length per player he may set, in seconds (0: until he moves on, or the player passes). */
 export const ANIM_SECONDS = [0, 15, 30, 45, 60, 90, 120, 180, 240, 300];
@@ -17,6 +20,8 @@ export const ANIM_SECONDS = [0, 15, 30, 45, 60, 90, 120, 180, 240, 300];
 export const ANIM_VOTE_SECONDS = [0, 5, 10, 30];
 /** A defence's length (0: until he passes, or the animator stops him). */
 export const ANIM_DEFENCE_SECONDS = [0, 30, 60, 120, 180, 300];
+/** How many may run for mayor. */
+export const ANIM_SEATS = [1, 2, 3, 4, 5, 6];
 const DEFENCE_VOTES = 3;
 
 export interface AnimatorTable {
@@ -41,8 +46,15 @@ export interface AnimatorTable {
   after(ms: number, then: () => void): { clear(): void };
 }
 
+/**
+ * talk: the debate (and, before the mayor's election, the sign-ups); vote, defence: the vote in turn; marks: the raven
+ * and the owl choose before it; tie: the vote ended even, his call; elected: the new mayor talks; after: the vote is over,
+ * the night is on its way.
+ */
+export type AnimStage = "talk" | "vote" | "defence" | "marks" | "tie" | "elected" | "after";
+
 export class Animator {
-  stage: "talk" | "vote" | "defence" = "talk";
+  stage: AnimStage = "talk";
   open = new Set<string>(); // the mics he opened
   hands: string[] = []; // raised, the first one first
   speaker = ""; // whose debate it is
@@ -56,6 +68,10 @@ export class Animator {
   defenceSeconds = 0;
   reverse = false; // the turns go the other way round the table
   against = new Set<string>(); // who wants another animator
+  seats = 3; // the mayor's election: how many may run…
+  candidates: string[] = []; // …who does, first one first
+  only: string[] = []; // the vote may only go to these (the candidates; after a tie, the tied); none: anyone
+  private raised = new Map<string, number>(); // when each hand was last raised
   private picked = ""; // the voter's choice, not confirmed
   private defended = new Set<string>(); // one defence a vote
   private timer: { clear(): void } | null = null;
@@ -69,19 +85,22 @@ export class Animator {
 
   view() {
     const { stage, hands, speaker, voter, defender, endsAt, passing, order, seconds, voteSeconds, defenceSeconds, reverse } = this;
+    const { seats, candidates, only } = this;
     return {
       stage, open: [...this.open], hands, speaker, voter, defender, endsAt, passing, order, seconds, voteSeconds, defenceSeconds,
-      reverse, against: [...this.against],
+      reverse, against: [...this.against], seats, candidates, only,
     };
   }
 
-  /** A new day: everyone quiet, nobody's turn. */
+  /** A new day (or the mayor's election): everyone quiet, nobody's turn. */
   day() {
     this.close();
     this.stage = "talk";
     this.open.clear();
     this.hands = [];
     this.order = [];
+    this.only = [];
+    this.candidates = [];
   }
 
   /** Nothing runs any more. */
@@ -116,6 +135,7 @@ export class Animator {
     this.open = new Set([...this.open].filter((id) => living.has(id)));
     this.hands = this.hands.filter((id) => living.has(id));
     this.against = new Set([...this.against].filter((id) => living.has(id)));
+    this.candidates = this.candidates.filter((id) => living.has(id));
     if (this.speaker && !living.has(this.speaker)) this.advance();
     else if (this.defender && !living.has(this.defender)) this.endDefence();
     else if (this.voter && !this.table.voters().includes(this.voter)) this.nextVoter();
@@ -147,22 +167,70 @@ export class Animator {
     }
   }
 
+  /** The second round: [id] alone may talk (with the mayor, if his mic is open); whoever had the debate stops. */
+  solo(id: string) {
+    const mayor = this.table.mayor();
+    this.open = new Set([id, ...(this.open.has(mayor) ? [mayor] : [])]);
+    this.lower(id);
+    if (this.stage !== "talk") return;
+    this.close();
+    this.order = [];
+  }
+
+  /** Raised, or lowered; raised again only [ANIM.hand] after the last time (no spamming the animator's list). */
   hand(id: string) {
-    if (this.hands.includes(id)) this.lower(id);
-    else this.hands.push(id);
+    if (this.hands.includes(id)) return this.lower(id);
+    if (Date.now() - (this.raised.get(id) ?? 0) < ANIM.hand) return;
+    this.raised.set(id, Date.now());
+    this.hands.push(id);
   }
 
   private lower(id: string) {
     this.hands = this.hands.filter((h) => h !== id);
   }
 
+  // ---- the mayor's election ----
+
+  /** Running for mayor, or not any more: while there's room, before the vote. */
+  runs(id: string) {
+    if (this.stage !== "talk") return;
+    if (this.candidates.includes(id)) this.candidates = this.candidates.filter((c) => c !== id);
+    else if (this.candidates.length < this.seats) this.candidates.push(id);
+  }
+
+  /** The candidates' debate, in the order they put their names down. */
+  speeches() {
+    if (this.stage !== "talk" || !this.candidates.length) return;
+    this.order = this.candidates.slice(1);
+    this.speak(this.candidates[0]);
+  }
+
   // ---- the debate ----
 
-  /** The debate is [id]'s, then, round the table, the others' (each in turn when there's a length, else at "next"). */
+  /**
+   * The debate is [id]'s, then, round the table, the others' (each in turn when there's a length, else at "next"); the
+   * mayor always last, and his turn has no length. The mayor himself: he alone.
+   */
   floor(id: string) {
     if (this.stage !== "talk") return;
-    this.order = round(this.table.living(), id, this.reverse).slice(1);
+    const mayor = this.table.mayor();
+    this.order = id === mayor ? [] : this.withMayorLast(round(this.table.living(), id, this.reverse).slice(1));
     this.speak(id);
+  }
+
+  /** The debate from the mayor's neighbour (one way or the other round the table) to the mayor, last. */
+  floorFromMayor(reverse: boolean) {
+    const mayor = this.table.mayor();
+    if (this.stage !== "talk" || !this.table.living().includes(mayor)) return;
+    const [, first, ...rest] = round(this.table.living(), mayor, reverse);
+    if (!first) return this.floor(mayor);
+    this.order = this.withMayorLast(rest);
+    this.speak(first);
+  }
+
+  private withMayorLast(ids: string[]) {
+    const mayor = this.table.mayor();
+    return [...ids.filter((id) => id !== mayor), ...(this.table.living().includes(mayor) ? [mayor] : [])];
   }
 
   private speak(id: string) {
@@ -171,7 +239,7 @@ export class Animator {
     this.passing = false;
     this.endsAt = 0;
     this.lower(id);
-    if (this.seconds) this.run(this.seconds * 1000, () => this.advance());
+    if (this.seconds && id !== this.table.mayor()) this.run(this.seconds * 1000, () => this.advance());
   }
 
   /** On to the next one who may talk; nobody left: the debate is over. */
@@ -197,30 +265,35 @@ export class Animator {
     if (!this.endsAt || this.endsAt - Date.now() > ANIM.pass) this.run(ANIM.pass, done);
   }
 
-  /** He's done talking: the next one (no set length: the animator says who), or the vote goes on after his defence. */
+  /** He's done talking: the next one; after his defence, the vote goes on. */
   pass(id: string) {
     if (this.defender === id) return this.endDefence();
-    if (this.speaker !== id) return;
-    if (this.seconds) return this.advance();
-    this.timer?.clear();
-    this.speaker = "";
-    this.endsAt = 0;
-    this.passing = false;
+    if (this.speaker === id) this.advance();
   }
 
   // ---- the vote ----
 
-  /** The vote begins with [from] and goes round the table; the mayor comes last. Every mic closes. */
-  startVote(from: string) {
-    if (this.stage !== "talk") return;
+  /**
+   * The vote begins with [from] and goes round the table ([reverse]: the other way); the mayor comes last. Every mic
+   * closes.
+   */
+  startVote(from: string, reverse = this.reverse) {
+    if (this.stage !== "talk" && this.stage !== "marks" && this.stage !== "tie") return;
     this.close();
     this.open.clear();
     this.table.clearVotes();
     this.defended.clear();
     this.stage = "vote";
-    const voters = round(this.table.voters(), from, this.reverse), mayor = this.table.mayor();
+    const voters = round(this.table.voters(), from, reverse), mayor = this.table.mayor();
     this.order = [...voters.filter((id) => id !== mayor), ...voters.filter((id) => id === mayor)];
     this.nextVoter();
+  }
+
+  /** From the mayor's neighbour, the mayor last. */
+  voteFromMayor(reverse: boolean) {
+    const mayor = this.table.mayor();
+    const [, first] = round(this.table.voters(), mayor, reverse);
+    if (first) this.startVote(first, reverse);
   }
 
   private nextVoter() {
@@ -237,19 +310,29 @@ export class Animator {
     this.table.voteOver();
   }
 
+  /** May [target] be voted for, in this vote? */
+  allowed(target: string) {
+    return (!this.only.length || this.only.includes(target)) && this.table.mayBeVoted(target);
+  }
+
   /** The voter's choice; what he confirms, or his time running out, makes his vote. */
   pick(id: string, target: string) {
-    if (this.voter === id && this.table.mayBeVoted(target)) this.picked = target;
+    if (this.voter === id && this.allowed(target)) this.picked = target;
   }
 
   confirm(id: string, target: string) {
-    if (this.voter === id && this.table.mayBeVoted(target)) this.cast(target);
+    if (this.voter === id && this.allowed(target)) this.cast(target);
+  }
+
+  /** He votes for nobody. */
+  abstain(id: string) {
+    if (this.voter === id) this.cast("");
   }
 
   private cast(target: string) {
     const voter = this.voter;
     this.timer?.clear();
-    if (!target || !this.table.mayBeVoted(target)) return this.nextVoter(); // (an empty vote)
+    if (!target || !this.allowed(target)) return this.nextVoter(); // (an empty vote)
     this.table.vote(voter, target);
     // Three votes: he defends himself, once, as long as he likes.
     const defence = this.table.defends() && !this.defended.has(target) && this.table.tally(target) >= DEFENCE_VOTES;
@@ -265,10 +348,20 @@ export class Animator {
 
   /** Started by mistake: no vote; the debate goes on. */
   cancelVote() {
-    if (this.stage === "talk") return;
+    if (this.stage !== "vote" && this.stage !== "defence" && this.stage !== "marks") return;
     this.close();
     this.order = [];
     this.defended.clear();
+    this.stage = "talk";
+    this.table.clearVotes();
+  }
+
+  /** A tie: the vote again, only between [tied] (he says who starts it). */
+  revote(tied: string[]) {
+    this.close();
+    this.order = [];
+    this.only = tied;
+    if (this.candidates.length) this.candidates = this.candidates.filter((id) => tied.includes(id));
     this.stage = "talk";
     this.table.clearVotes();
   }

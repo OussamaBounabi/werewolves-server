@@ -46,7 +46,7 @@ import { MimicRoom } from "./rooms/MimicRoom.js";
 import { ChessAnalysisRoom } from "./rooms/ChessAnalysisRoom.js";
 import { ClanLoungeRoom } from "./rooms/ClanLoungeRoom.js";
 import { kickFromApp, PresenceRoom } from "./rooms/PresenceRoom.js";
-import { onlineCount, roommates, roomsOf, whereIs } from "./presence.js";
+import { hiddenFriends, onlineCount, roommates, roomsOf, whereIs } from "./presence.js";
 import { todayNow } from "./metrics.js";
 import express from "express";
 import { fileURLToPath } from "node:url";
@@ -403,6 +403,16 @@ const server = defineServer({
       }
     }),
     // Who I blocked is in this room (Authorization: Bearer <ID token>, body { room }): { names }, before I go in.
+    // A VIP Pro's friends who look offline (Authorization: Bearer <ID token>): their real presence.
+    api_presence_hidden: createEndpoint("/api/presence/hidden", { method: "POST" }, async (ctx) => {
+      const token = bearer(ctx);
+      if (!token) throw ctx.error(400, { error: "missing token" });
+      try {
+        return await hiddenFriends(token);
+      } catch (e) {
+        throw ctx.error(statusFor(e), { error: (e as Error).message });
+      }
+    }),
     api_rooms_blocked: createEndpoint("/api/rooms-blocked", { method: "POST" }, async (ctx) => {
       const token = bearer(ctx);
       if (!token) throw ctx.error(400, { error: "missing token" });
@@ -509,6 +519,7 @@ const server = defineServer({
         ...roomInfo(r),
         phase: r.metadata?.phase ?? "",
         day: r.metadata?.day ?? 0,
+        animator: r.metadata?.animator ?? "", // Werewolf: its animator's name ("-": none yet; "": no animator mode)
         clients: r.clients,
       }));
       return { rooms };

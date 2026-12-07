@@ -1,4 +1,4 @@
-import { savePresence, type Where } from "./accounts.js";
+import { db, savePresence, signedIn, type Where } from "./accounts.js";
 import { leaveCallsIn } from "./calls.js";
 
 /**
@@ -18,6 +18,25 @@ export function setHidden(uid: string, on: boolean) {
   if (on) hidden.add(uid);
   else hidden.delete(uid);
   changed(uid);
+}
+
+/**
+ * A VIP Pro sees through it: his friends who look offline though they're here, and where (online, or which game; never
+ * their room). Nobody else gets anything.
+ */
+export async function hiddenFriends(idToken: string) {
+  const { uid } = await signedIn(idToken);
+  const client = await db();
+  const me = await client.collection("users").getOne(uid, { fields: "vipPro" });
+  if (me.vipPro !== true || hidden.size === 0) return { friends: [] };
+  const rows = await client.collection("friends").getFullList({ filter: client.filter("user = {:uid}", { uid }), fields: "friend" });
+  const friends = rows.map((r) => r.friend as string).filter((f) => hidden.has(f));
+  return {
+    friends: friends
+      .map((f) => ({ uid: f, ...whereIs(f) }))
+      .filter((w) => w.state !== "offline")
+      .map(({ uid: f, state, game }) => ({ uid: f, state, game })),
+  };
 }
 
 /** Whether he looks offline to his friends (his "typing" and "in the chat" aren't passed on either). */

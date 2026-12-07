@@ -15,7 +15,7 @@ import * as adminTools from "../src/admin.js";
 import { avatarIds, frameIds } from "../src/avatars.js";
 import { dayKey, weekKey } from "../src/missions.js";
 import { cleanEvents, cleanMissionPlan, cleanSettings, cleanStorePlan, cleanTiers } from "../src/plans.js";
-import { appClosed, appOpened, enterRoom, leaveRoom, presenceSaved, roommates } from "../src/presence.js";
+import { appClosed, appOpened, enterRoom, hiddenFriends, leaveRoom, presenceSaved, roommates } from "../src/presence.js";
 import { vanishChats } from "../src/chat.js";
 import * as groups from "../src/groups.js";
 import * as flames from "../src/flames.js";
@@ -1213,8 +1213,16 @@ describe("PocketBase", function () {
       enterRoom(a.id, "uno", `hide-${a.id}`);
       assert.strictEqual(await row(), "offline");
       assert.strictEqual((await user(a.id)).room, `hide-${a.id}`); // (the chat's rule still knows)
+      // A VIP Pro friend sees through it (where he plays, never his room); a plain friend doesn't.
+      const [pro, plain] = [await player(), await player()];
+      await befriend(a, pro);
+      await befriend(a, plain);
+      await admin.collection("users").update(pro.id, { vipPro: true });
+      assert.deepStrictEqual(await hiddenFriends(pro.idToken), { friends: [{ uid: a.id, state: "in_game", game: "uno" }] });
+      assert.deepStrictEqual(await hiddenFriends(plain.idToken), { friends: [] });
       await accounts.setNotify(a.idToken, { online: true });
       assert.strictEqual(await row(), "in_game");
+      assert.deepStrictEqual(await hiddenFriends(pro.idToken), { friends: [] }); // (seen by everyone again)
       leaveRoom(a.id, `hide-${a.id}`);
       appClosed(a.id);
       await presenceSaved();

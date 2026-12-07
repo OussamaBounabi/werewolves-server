@@ -60,18 +60,18 @@ describe("the animator", () => {
     const { t, a, ring } = table();
     t.quiet.add("e");
     a.seconds = 30;
-    a.floor("c");
-    assert.deepStrictEqual([a.speaker, a.order, t.timers[0].ms], ["c", ["d", "e", "a", "b"], 30_000]);
+    a.floor("a");
+    assert.deepStrictEqual([a.speaker, a.order, t.timers[0].ms], ["a", ["c", "d", "e", "b"], 30_000]); // (b, the mayor, last)
+    ring();
+    assert.strictEqual(a.speaker, "c");
     ring();
     assert.strictEqual(a.speaker, "d");
-    ring();
-    assert.strictEqual(a.speaker, "a"); // (e is silenced)
-    a.pass("d"); // not his turn
-    assert.strictEqual(a.speaker, "a");
-    a.pass("a"); // done early
-    assert.strictEqual(a.speaker, "b");
-    ring();
-    assert.deepStrictEqual([a.speaker, a.endsAt, t.timers.length], ["", 0, 0]);
+    a.pass("c"); // not his turn
+    assert.strictEqual(a.speaker, "d");
+    a.pass("d"); // done early: e is silenced, so the mayor
+    assert.deepStrictEqual([a.speaker, a.endsAt, t.timers.length], ["b", 0, 0]); // his turn: no length
+    a.pass("b");
+    assert.deepStrictEqual([a.speaker, a.order], ["", []]);
   });
 
   it("next: ten seconds more, pressed again at once; no length: until next or he passes", () => {
@@ -82,14 +82,12 @@ describe("the animator", () => {
     a.next();
     assert.deepStrictEqual([a.speaker, a.passing, t.timers[0].ms], ["a", true, ANIM.pass]);
     ring();
-    assert.deepStrictEqual([a.speaker, a.passing], ["b", false]);
+    assert.deepStrictEqual([a.speaker, a.passing], ["c", false]);
     a.next();
     a.next();
-    assert.deepStrictEqual([a.speaker, t.timers.length], ["c", 0]);
-    a.pass("c"); // the animator says who's next
-    assert.strictEqual(a.speaker, "");
-    a.next();
-    assert.strictEqual(a.speaker, "d");
+    assert.deepStrictEqual([a.speaker, t.timers.length], ["d", 0]);
+    a.pass("d"); // no length: his pass gives it to the next one all the same
+    assert.strictEqual(a.speaker, "e");
     a.mics(false); // everyone quiet: the debate stops
     assert.deepStrictEqual([a.speaker, a.order], ["", []]);
   });
@@ -178,8 +176,8 @@ describe("the animator", () => {
     const { a } = table();
     a.reverse = true;
     a.seconds = 0;
-    a.floor("b");
-    assert.deepStrictEqual(a.order, ["a", "e", "d", "c"]);
+    a.floor("c");
+    assert.deepStrictEqual(a.order, ["a", "e", "d", "b"]); // (the mayor last)
     a.startVote("d"); // (the one talking stops)
     assert.deepStrictEqual([a.speaker, a.voter, a.order], ["", "d", ["c", "a", "e", "b"]]);
   });
@@ -190,6 +188,74 @@ describe("the animator", () => {
     a.startVote("a");
     for (const v of ["a", "c", "d", "e", "b"]) a.confirm(v, "c");
     assert.deepStrictEqual([a.stage, a.defender, t.over], ["talk", "", 1]);
+  });
+
+  it("the mayor's side: from his neighbour one way or the other, him last; him alone; his mic in the second round", () => {
+    const { a } = table();
+    a.seconds = 30;
+    a.floorFromMayor(false);
+    assert.deepStrictEqual([a.speaker, a.order], ["c", ["d", "e", "a", "b"]]);
+    a.mics(false);
+    a.floorFromMayor(true);
+    assert.deepStrictEqual([a.speaker, a.order], ["a", ["e", "d", "c", "b"]]);
+    a.mics(false);
+    a.floor("b"); // (the mayor himself: he alone, no length)
+    assert.deepStrictEqual([a.speaker, a.order, a.endsAt], ["b", [], 0]);
+    a.mics(false);
+    a.mic("b", true);
+    a.mic("c", true);
+    a.floor("a");
+    a.solo("d"); // his mic, and the mayor's still: nobody else's; the debate stops
+    assert.deepStrictEqual([[...a.open].sort(), a.speaker, a.order], [["b", "d"], "", []]);
+    a.mic("b", false);
+    a.solo("e");
+    assert.deepStrictEqual([...a.open], ["e"]);
+    a.voteFromMayor(true);
+    assert.deepStrictEqual([a.voter, a.order], ["a", ["e", "d", "c", "b"]]);
+  });
+
+  it("a raised hand: raised again only five seconds later", () => {
+    const { a } = table();
+    a.hand("c");
+    a.hand("c"); // (lowered)
+    a.hand("c"); // too soon
+    assert.deepStrictEqual(a.hands, []);
+    const at = Date.now;
+    Date.now = () => at() + ANIM.hand + 1;
+    try {
+      a.hand("c");
+      assert.deepStrictEqual(a.hands, ["c"]);
+    } finally {
+      Date.now = at;
+    }
+  });
+
+  it("running for mayor: as many as he allows; their debate in that order; only them to vote for, or nobody", () => {
+    const { t, a } = table();
+    t.defends = false;
+    a.seats = 2;
+    a.runs("d");
+    a.runs("a");
+    a.runs("e"); // (full)
+    a.runs("a"); // (withdrawn)
+    a.runs("c");
+    assert.deepStrictEqual(a.candidates, ["d", "c"]);
+    a.seconds = 0;
+    a.speeches();
+    assert.deepStrictEqual([a.speaker, a.order], ["d", ["c"]]);
+    a.pass("d");
+    assert.strictEqual(a.speaker, "c");
+    a.only = a.candidates;
+    a.startVote("a");
+    a.confirm("a", "e"); // (not running)
+    assert.strictEqual(a.voter, "a");
+    a.abstain("a"); // nobody
+    assert.deepStrictEqual([t.votes.has("a"), a.voter], [false, "c"]);
+    for (const v of ["c", "d", "e", "b"]) a.confirm(v, "d");
+    assert.strictEqual(t.over, 1);
+    // A tie: the vote again, only between the tied.
+    a.revote(["c", "d"]);
+    assert.deepStrictEqual([a.stage, a.only, a.candidates, t.votes.size], ["talk", ["c", "d"], ["d", "c"], 0]);
   });
 
   it("a death or a shot: the turn waits, then goes on with those still there", () => {

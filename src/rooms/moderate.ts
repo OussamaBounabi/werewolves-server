@@ -18,6 +18,8 @@ type Moderated = Room & {
   tableTalk?: { say(text: string): void; allLines(): ChatLine[] };
   adminSay?(text: string): void; // Werewolf's chat
   adminLines?(): ChatLine[];
+  animatorId?(): string; // Werewolf's animator (his connection), if any
+  replaceAnimator?(): boolean; // …support takes it from him: another is elected
 };
 
 const muted = new Map<string, Set<string>>(); // roomId → the uids support muted there
@@ -46,13 +48,15 @@ export function roomPeople(roomId: string) {
     const id = idIn(room, c);
     people.set(a.uid, {
       uid: a.uid, name: a.name, avatar: a.avatar ?? 0, frame: a.frame ?? 0, seated: seated(room, id),
+      animator: !!room.animatorId && room.animatorId() === id,
       muted: isChatMuted(roomId, a.uid) || voiceMuted(roomId, id),
     });
   }
   return { people: [...people.values()], canSay: !!(room.tableTalk || room.adminSay), lines: chatLines(roomId).slice(-60) };
 }
 
-/** Support's action in a room: "close", "kick" / "mute" / "unmute" [uid], "say" [text]. */
+/** Support's action in a room: "close", "kick" / "mute" / "unmute" [uid], "say" [text], "animator" (Werewolf: another
+ *  animator is elected; he watches). */
 export async function moderate(roomId: string, action: string, uid = "", text = "") {
   const room = roomById(roomId);
   if (!room) throw new Error("this room is gone");
@@ -96,6 +100,9 @@ export async function moderate(roomId: string, action: string, uid = "", text = 
       else throw new Error("this game has no chat");
       return;
     }
+    case "animator":
+      if (!room.replaceAnimator?.()) throw new Error("no animator");
+      return;
     default:
       throw new Error("action");
   }
