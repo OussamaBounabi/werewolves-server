@@ -393,6 +393,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
   private kidnaps: { by: string; a: string; b: string }[] = []; // tonight's kidnappings: [a] taken, [b] wanted in his place
   private kidnapsToday: { by: string; a: string; b: string }[] = []; // …settled with today's vote
   private kidnapSwitch = false; // the mayor's call today
+  private kidnapsUsed = new Set<string>(); // kidnapper wolves who have used their power (once a game)
 
   // The Flutter client reads state from this plain message instead of Colyseus's binary patches.
   onBeforePatch() {
@@ -2376,7 +2377,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     }
     const skippable = [
       "doubler", "actor", "wolf_summoner", "policeman", "leprechaun", "green_wolf", "red_wolf", "big_bad_wolf", "white_wolf",
-      "killer",
+      "killer", "kidnapper",
     ].includes(step);
     if (skippable && this.state.phase === "night" && this.acting.has(id) && this.isAlive(id)) return this.acted(id);
     if (step !== "wolf_powers" || !this.powerActors.has(id)) return;
@@ -2427,9 +2428,10 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     this.openStep("killer", "killer", killers, () => this.startKidnapperStep());
   }
 
-  /** Each night: the kidnapper wolf takes a player, and names the one he wants in his place. */
+  /** Once a game, the night he likes (he may pass): the kidnapper wolf takes a player, and names the one he wants in his
+   *  place. */
   private startKidnapperStep() {
-    const kidnappers = this.livingSeats().length >= 3 ? this.holders("kidnapper") : [];
+    const kidnappers = this.livingSeats().length >= 3 ? this.holders("kidnapper").filter((id) => !this.kidnapsUsed.has(id)) : [];
     if (!kidnappers.length) return this.startWitchSeerStep();
     this.openStep("kidnapper", "kidnapper", kidnappers, () => this.startWitchSeerStep());
   }
@@ -2439,6 +2441,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     const id = client.sessionId, { a, b } = msg ?? {};
     if (!this.isAlive(a) || !this.isAlive(b) || a === b || a === id || b === id) return;
     this.kidnaps = [...this.kidnaps.filter((k) => k.by !== id), { by: id, a, b }];
+    this.kidnapsUsed.add(id);
     this.visit(id, a, b);
     this.logEvent("kidnap_chose", { a: this.nameOf(a), b: this.nameOf(b) }, id);
     this.acted(id);
@@ -4475,6 +4478,9 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
       else if (msg.do === "solo" && alive) a.solo(target);
       else if (msg.do === "speeches" && electing) a.speeches();
       else if (msg.do === "next") a.next();
+      else if (msg.do === "previous") a.previous();
+      else if (msg.do === "more") a.more();
+      else if (msg.do === "stop") a.stop();
       else if (msg.do === "vote" && alive) this.animVote(() => a.startVote(target));
       else if (msg.do === "vote_side") this.animVote(() => a.voteFromMayor(msg.on === true));
       else if (msg.do === "cancel") this.cancelMarks() || a.cancelVote();
@@ -4884,8 +4890,19 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     if (partner && this.isAlive(partner)) {
       this.kill(partner, "love");
     }
-    // His heart's keeper dead: the purple wolf dies with him.
-    for (const [purple, holder] of this.hearts) if (holder === sessionId && this.isAlive(purple)) this.kill(purple, "heart");
+    // His heart's keeper dead: the purple wolf dies with him; but not when he's the last one left (the village died
+    // first: the wolves win), nor when the keeper only left the game (a wolf like the others from now on).
+    for (const [purple, keeper] of this.hearts) {
+      if (keeper !== sessionId || !this.isAlive(purple)) continue;
+      const alone = this.livingSeats().every((id) => id === purple);
+      if (inPlay && !alone) {
+        this.kill(purple, "heart");
+        continue;
+      }
+      this.hearts.delete(purple);
+      this.sendRole(purple);
+      if (!inPlay) this.logEvent("heart_free", { name: player.name }, purple);
+    }
     this.turnWildChildren(sessionId);
     // A wolf of the pack is dead: the dream wolf wakes from the next night. A wolf cub's death: two hunts next time.
     if (this.isPack(sessionId)) this.realWolfDied = true;

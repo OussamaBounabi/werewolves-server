@@ -869,6 +869,7 @@ export async function savePushToken(idToken: string, token: string) {
 }
 
 const pushed = new Set<string>(); // messages already pushed (each once)
+const invitedAt = new Map<string, number>(); // "from to" → when his last invite rang: one every 5 s at most
 
 /**
  * The notifications a player may turn off: a clanmate opened a room, a line in the clan's chat, a friend's (or a group's)
@@ -977,6 +978,12 @@ export async function pushMessage(idToken: string, id: string) {
       if (!mine || (await client.collection("messages").getList(1, 1, { filter: sent })).totalItems > 1) return;
       type = "request";
     }
+  }
+  if (type === "invite") {
+    const pairKey = `${uid} ${m.to}`, last = invitedAt.get(pairKey) ?? 0;
+    if (Date.now() - last < 5_000) return; // (invites spammed: they don't ring again and again)
+    if (invitedAt.size > 10_000) invitedAt.clear();
+    invitedAt.set(pairKey, Date.now());
   }
   const users = client.collection("users");
   const [me, him] = await Promise.all([users.getOne(uid, { fields: "name,username" }), users.getOne(m.to, { fields: "pushTokens,notify" })]);

@@ -231,6 +231,13 @@ describe("WerewolfRoom", () => {
       await waitFor(() => r.anim.passing);
       anim({ do: "next" });
       await waitFor(() => r.anim.speaker === table[3].sessionId);
+      anim({ do: "previous" });
+      await waitFor(() => r.anim.speaker === table[2].sessionId && views[0].animator.spoke.length === 1);
+      const left = r.anim.endsAt;
+      anim({ do: "more" });
+      await waitFor(() => r.anim.endsAt - left >= 29_000);
+      anim({ do: "stop" });
+      await waitFor(() => r.anim.speaker === "" && r.anim.order.length === 0);
       anim({ do: "mics", on: false });
       await waitFor(() => table.every((c) => !talk(c)));
     });
@@ -522,7 +529,32 @@ describe("WerewolfRoom", () => {
       assert.strictEqual(room.state.players.get(purple.sessionId)!.alive, false);
     });
 
-    it("the kidnapper wolf: the mayor hears; switch, the other dies; no switch, the kidnapped; no mayor: the kidnapped", async function () {
+    it("the purple wolf: his keeper leaving makes him a wolf like the others; the last two, his keeper killed: the wolves win", async function () {
+      this.timeout(40_000);
+      const { room, byRole, clients } = await startGame(MIX, 6);
+      const r = room as any;
+      const purple = byRole("purplewolf");
+      const keeper = clients.find((c: any) => c !== purple && r.roles.get(c.sessionId) === "villager");
+      r.giveHeart(purple.sessionId, keeper.sessionId);
+      r.kill(keeper.sessionId, "quit"); // left the game: he lives, his heart his own again
+      assert.deepStrictEqual([r.isAlive(purple.sessionId), r.hearts.has(purple.sessionId)], [true, false]);
+      assert.ok(r.privateLogs.get(purple.sessionId).some((e: any) => e.type === "heart_free"));
+      r.completeVote(purple.sessionId, [purple.sessionId], "vote"); // the vote kills him now
+      assert.strictEqual(r.isAlive(purple.sessionId), false);
+      // Another game: only the purple wolf and his keeper left, the keeper killed by night.
+      const next = await startGame(MIX, 6);
+      const r2 = next.room as any;
+      const purple2 = next.byRole("purplewolf");
+      const keeper2 = next.clients.find((c: any) => c !== purple2 && r2.roles.get(c.sessionId) === "villager");
+      r2.giveHeart(purple2.sessionId, keeper2.sessionId);
+      for (const c of next.clients) if (c !== purple2 && c !== keeper2) r2.kill(c.sessionId, "wolves");
+      r2.kill(keeper2.sessionId, "wolves");
+      assert.strictEqual(r2.isAlive(purple2.sessionId), true); // (the village died first)
+      assert.strictEqual(r2.endGameIfOver(), true);
+      assert.strictEqual(next.room.state.winner, "werewolves");
+    });
+
+    it("the kidnapper wolf: once a game, the night he likes; the mayor hears; switch, the other dies; no switch, the kidnapped; no mayor: the kidnapped", async function () {
       this.timeout(40_000);
       const { room, byRole, clients } = await startGame(MIX, 7);
       const r = room as any;
@@ -530,7 +562,10 @@ describe("WerewolfRoom", () => {
       const others = clients.filter((c: any) => c !== kidnapper).map((c: any) => c.sessionId);
       const [mayor, a, b, a2, b2] = others;
       room.state.mayorId = mayor;
+      // The night stops after his step (with the witch dead it would go on by itself and settle the kidnapping first).
+      r.startWitchSeerStep = (): void => void (room.state.nightStep = "");
       const kidnap = async (x: string, y: string) => {
+        r.kidnapsUsed.clear(); // (each case: as if a new game's)
         r.state.phase = "night";
         r.startKidnapperStep();
         await waitFor(() => room.state.nightStep === "kidnapper");
@@ -538,7 +573,18 @@ describe("WerewolfRoom", () => {
         await waitFor(() => room.state.nightStep !== "kidnapper");
         r.phaseTimer?.clear();
       };
+      // Not tonight: he passes, and keeps it.
+      r.state.phase = "night";
+      r.startKidnapperStep();
+      await waitFor(() => room.state.nightStep === "kidnapper");
+      kidnapper.send("power_pass");
+      await waitFor(() => room.state.nightStep !== "kidnapper");
+      r.phaseTimer?.clear();
+      assert.deepStrictEqual([r.kidnaps, r.kidnapsUsed.has(kidnapper.sessionId)], [[], false]);
       await kidnap(a, b);
+      // Used: his step never comes again.
+      r.startKidnapperStep();
+      assert.notStrictEqual(room.state.nightStep, "kidnapper");
       const asked = clients.find((c: any) => c.sessionId === mayor).waitForMessage("kidnap_ask");
       r.tellKidnaps();
       assert.deepStrictEqual(((await asked) as any).kidnaps, [{ a, b }]);
