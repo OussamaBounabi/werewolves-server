@@ -276,10 +276,12 @@ export async function exchangeToken(idToken: string, appVersion?: unknown, devic
   if (!account) return { setup: true, verified: !unverified(user) };
   const client = await db();
   // The version of the app he opened, kept on his account: the owner sees who is still on an old one. And his
-  // phone, for a ban of the phone.
-  const changes: Record<string, string> = {};
+  // phone, for a ban of the phone, and every phone he has used (a ban of his phone bans them all).
+  const changes: Record<string, unknown> = {};
   if (typeof appVersion === "string" && /^[0-9A-Za-z.+-]{1,20}$/.test(appVersion)) changes.appVersion = appVersion;
   if (phone) changes.device = phone;
+  const devices = phonesOf(account);
+  if (phone && !devices.includes(phone)) changes.devices = [...devices, phone].slice(-20);
   if (lang === "ar" || lang === "en" || lang === "fr") changes.lang = lang; // (targeted notifications)
   changes.lastSeen = dzDay(Date.now()); // (once a day: the admin app's "not seen for n days")
   if (Object.entries(changes).some(([key, value]) => account[key] !== value)) {
@@ -390,6 +392,12 @@ export class BanError extends AuthError {
 const FOREVER = "9999-12-31 00:00:00.000Z";
 const DEVICE = /^[0-9A-Za-z_-]{6,64}$/; // Android's id of the phone, for this app
 
+/** Every phone [user] has opened the app on (his last one included). */
+const phonesOf = (user: RecordModel) => {
+  const all = (Array.isArray(user.devices) ? user.devices : []).filter((d): d is string => typeof d === "string");
+  return user.device && !all.includes(user.device) ? [...all, String(user.device)] : all;
+};
+
 /** Throws if [user] is banned, or the phone the app runs on ([device]) is. */
 async function checkBan(user: RecordModel | null, device?: string) {
   if (user && parseDate(user.bannedUntil) > Date.now()) throw new BanError(String(user.bannedUntil), String(user.banReason ?? ""), false);
@@ -480,29 +488,29 @@ export async function adminNotice(uid: string, kind: unknown, text: unknown) {
 }
 
 /**
- * Bans a player for [days] (-1: for good), with [phone] the phone he last opened the app on too (every account on
- * it); 0 lifts his bans, his phone's included. [phoneKnown]: false if his app is too old to have told his phone.
+ * Bans a player for [days] (-1: for good), with [phone] every phone he has opened the app on too (every account on
+ * them); 0 lifts his bans, his phones' included. [phoneKnown]: false if his app is too old to have told his phone.
  */
 export async function adminBan(uid: string, days: number, reason: unknown, phone: boolean) {
   if (!Number.isInteger(days) || days < -1) throw new Error("days");
   const client = await db();
   const user = await client.collection("users").getOne(uid);
-  const device = String(user.device ?? "");
+  const devices = phonesOf(user);
   const why = typeof reason === "string" ? reason.trim().slice(0, 200) : "";
   if (days === 0) {
     await client.collection("users").update(uid, { bannedUntil: "", banReason: "" });
-    const filter = device ? client.filter("device = {:device} || user = {:uid}", { device, uid }) : client.filter("user = {:uid}", { uid });
+    const filter = [client.filter("user = {:uid}", { uid }), ...devices.map((device) => client.filter("device = {:device}", { device }))].join(" || ");
     for (const b of await client.collection("device_bans").getFullList({ filter })) await client.collection("device_bans").delete(b.id);
-    return { phoneKnown: device !== "" };
+    return { phoneKnown: devices.length > 0 };
   }
   const until = days === -1 ? FOREVER : pbDate(Date.now() + days * 86_400_000);
   await client.collection("users").update(uid, { bannedUntil: until, banReason: why });
-  if (phone && device) {
+  for (const device of phone ? devices : []) {
     const ban = { device, until, reason: why, user: uid };
     const found = await maybe(client.collection("device_bans").getFirstListItem(client.filter("device = {:device}", { device })));
     await (found ? client.collection("device_bans").update(found.id, ban) : client.collection("device_bans").create(ban));
   }
-  return { phoneKnown: device !== "" };
+  return { phoneKnown: devices.length > 0 };
 }
 
 /** Who is banned now: accounts, and phones (with the account each was banned with). */
@@ -515,7 +523,9 @@ export async function adminBans() {
   ]);
   return {
     accounts: accounts.map((u) => ({ ...brief(u, u.id), reason: String(u.banReason ?? "") })),
-    phones: phones.map((b) => ({ ...brief(b.expand?.user, String(b.user)), until: String(b.until), reason: String(b.reason ?? "") })),
+    // (one line a player: his phones are banned together; the latest ban wins)
+    phones: [...new Map(phones.map((b) => [String(b.user), b])).values()]
+      .map((b) => ({ ...brief(b.expand?.user, String(b.user)), until: String(b.until), reason: String(b.reason ?? "") })),
   };
 }
 

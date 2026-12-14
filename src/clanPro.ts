@@ -1,4 +1,3 @@
-import type { Room } from "colyseus";
 import { db, dzDay, maybe, parseDate, pbDate, pushToUsers, settings, signedIn } from "./accounts.js";
 import { CLAN_PACKS, CLAN_SLOTS, clanPriceOf, slotOf } from "./clanItems.js";
 import { CLAN_SENDER, ClanError, forClan, memberOf, may, myMembership, notWithClanmates } from "./clans.js";
@@ -292,36 +291,6 @@ export async function deleteClanEvent(idToken: string, id: string) {
   if (!event || event.clan !== me.clan) throw new ClanError("invalid");
   await client.collection("clan_events").delete(id);
   return { ok: true };
-}
-
-/**
- * A Pro clan's member arrives in a room: everyone there sees the entrance his clan wears. Once a player a room; the app asks,
- * the server reads what's true.
- */
-export function clanEntrances(room: Room) {
-  const shown = new Set<string>();
-  room.onMessage("clan_entrance", async (client) => {
-    const uid = String((client as { auth?: { account?: { uid?: string } } }).auth?.account?.uid ?? "");
-    if (!uid || shown.has(uid)) return;
-    shown.add(uid);
-    try {
-      const pb = await db();
-      const m = await memberOf(pb, uid);
-      if (!m) return;
-      const [clan, user] = await Promise.all([
-        pb.collection("clans").getOne(m.clan, { fields: "pro,equipped,name,tag" }),
-        pb.collection("users").getOne(uid, { fields: "name,username,avatar" }),
-      ]);
-      const enter = String(clan.equipped?.enter ?? "");
-      if (clan.pro !== true || !enter) return;
-      room.broadcast("clan_entrance", {
-        n: Number(enter.split(".")[1]) || 1, color: String(clan.equipped?.color ?? "color.gold").split(".")[1],
-        name: user.name || user.username, avatar: Number(user.avatar) || 0, clan: clan.name, tag: clan.tag,
-      });
-    } catch (e) {
-      console.error("clan entrance failed", e);
-    }
-  });
 }
 
 /** A members-only room: may [uid] come in with [others] there? In the same Pro clan as one of them. */

@@ -528,7 +528,8 @@ describe("PocketBase", function () {
       await pro.buyClanItem(lead.idToken, "pack.moon_wolf");
       await pro.wearClanPack(lead.idToken, "moon_wolf");
       const worn = (await clan()).equipped;
-      assert.deepStrictEqual([worn.color, worn.fx, worn.banner, worn.lounge, worn.pin], ["color.moon", "fx.11", "banner.moon_wolf", "lounge.moon_wolf", "pin.1"]);
+      assert.deepStrictEqual([worn.color, worn.fx, worn.banner, worn.lounge, worn.pin], ["color.moon", "fx.11", "banner.moon_wolf", undefined, undefined]);
+      await assert.rejects(pro.buyClanItem(lead.idToken, "enter.1"), /invalid/); // (out of the store)
       assert.strictEqual((await clan()).diamonds, 100);
       await assert.rejects(member.pb.collection("clans").update(id, { pro: true }));
       // An announcement a day, polls, the calendar.
@@ -1395,6 +1396,18 @@ describe("PocketBase", function () {
       await exchange(p, "phone-aaa111");
       await exchange(q, "phone-aaa111");
       await assert.rejects(accounts.adminBan(p.id, -2, "", false), /days/);
+    });
+
+    it("a ban of his phone bans every phone he has opened the app on, and lifts them all", async () => {
+      const [p, q] = [await player(), await player()];
+      for (const phone of ["phone-ccc333", "phone-ddd444", "phone-ccc333"]) await exchange(p, phone);
+      assert.deepStrictEqual((await user(p.id)).devices, ["phone-ccc333", "phone-ddd444"]);
+      await accounts.adminBan(p.id, 2, "", true);
+      for (const phone of ["phone-ccc333", "phone-ddd444"]) await assert.rejects(exchange(q, phone), banned(true));
+      await exchange(q, "phone-eee555");
+      assert.strictEqual((await accounts.adminBans()).phones.filter((b) => b.uid === p.id).length, 1); // (one line)
+      await accounts.adminBan(p.id, 0, "", false);
+      for (const phone of ["phone-ccc333", "phone-ddd444"]) await exchange(q, phone);
     });
 
     it("sends a player messages and warnings: he reads his own and marks them read, and may change nothing else", async () => {

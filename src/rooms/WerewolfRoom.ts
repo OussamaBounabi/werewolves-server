@@ -1,4 +1,4 @@
-import { clanEntrances, sameProClan } from "../clanPro.js";
+import { sameProClan } from "../clanPro.js";
 import { Room, Client, ServerError, matchMaker } from "colyseus";
 import { WerewolfState, PlayerState } from "./schema/WerewolfState.js";
 import { randomAvatar, randomFrame } from "../avatars.js";
@@ -511,7 +511,6 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     this.onMessage("heart", (client, msg: { targetId: string }) => this.handleHeart(client, msg));
     this.onMessage("kidnap", (client, msg: { a: string; b: string }) => this.handleKidnap(client, msg));
     this.onMessage("kidnap_switch", (client, msg: { on: boolean }) => this.handleKidnapSwitch(client, msg));
-    clanEntrances(this);
     listWatchers(this, (c) => this.spectators.has(c.sessionId));
     this.onMessage("emoji", (client, msg: { id: string }) => this.handleEmoji(client, msg));
     this.onMessage("throw", (client, msg: { to: string; item: string }) => void this.handleThrow(client, msg));
@@ -3849,6 +3848,8 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     if (this.anim) {
       this.anim.day(); // the day is the animator's: no length
       this.punished.clear();
+      const mayor = this.state.mayorId; // the mayor's mic opens with the day
+      if (this.isAlive(mayor) && !this.state.players.get(mayor)!.silenced) this.anim.mic(mayor, true);
       return this.noTimer();
     }
     // (The room plays with an animator and has none for now: a day as usual, two minutes at least.)
@@ -4296,7 +4297,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     const { playerId: _, ...seat } = this.animSeat;
     return {
       ...seat, id: this.anim.id, connected: this.animHere, ...this.anim.view(), ...candidates,
-      need: Math.floor(this.livingSeats().length / 2) + 1, askShot: this.asking ? this.askShot : "",
+      need: Math.floor(this.livingSeats().length / 2) + 1, askShot: this.asking ? this.askShot : "", punished: [...this.punished],
     };
   }
 
@@ -4485,7 +4486,11 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
       else if (msg.do === "vote_side") this.animVote(() => a.voteFromMayor(msg.on === true));
       else if (msg.do === "cancel") this.cancelMarks() || a.cancelVote();
       else if (msg.do === "revote" && a.stage === "tie") a.revote(a.only);
-      else if (msg.do === "punish" && alive && !electing && !this.punished.has(target)) {
+      else if (msg.do === "punish" && alive && !electing && msg.on === false && this.punished.has(target)) {
+        this.punished.delete(target); // (taken back: he may punish him again today)
+        this.state.players.get(target)!.voteBonus -= 2;
+        this.logEvent("animator_unpunish", { name: this.nameOf(target) });
+      } else if (msg.do === "punish" && alive && !electing && msg.on !== false && !this.punished.has(target)) {
         this.punished.add(target); // (once a day for each player)
         this.state.players.get(target)!.voteBonus += 2;
         this.logEvent("animator_punish", { name: this.nameOf(target) });
@@ -4891,17 +4896,19 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
       this.kill(partner, "love");
     }
     // His heart's keeper dead: the purple wolf dies with him; but not when he's the last one left (the village died
-    // first: the wolves win), nor when the keeper only left the game (a wolf like the others from now on).
+    // first: the wolves win), nor when the keeper only left the game or the animator put him out (a wolf like the
+    // others from now on).
+    const putOut = !inPlay || cause === "animator";
     for (const [purple, keeper] of this.hearts) {
       if (keeper !== sessionId || !this.isAlive(purple)) continue;
       const alone = this.livingSeats().every((id) => id === purple);
-      if (inPlay && !alone) {
+      if (!putOut && !alone) {
         this.kill(purple, "heart");
         continue;
       }
       this.hearts.delete(purple);
       this.sendRole(purple);
-      if (!inPlay) this.logEvent("heart_free", { name: player.name }, purple);
+      if (putOut) this.logEvent("heart_free", { name: player.name }, purple);
     }
     this.turnWildChildren(sessionId);
     // A wolf of the pack is dead: the dream wolf wakes from the next night. A wolf cub's death: two hunts next time.

@@ -18,16 +18,19 @@ describe("clans", () => {
     assert.strictEqual(clanLevel(390_000, true), 13);
   });
 
-  it("the clan store: every badge but E16, five packs of known items, one item for each of a pack's places", () => {
+  it("the clan store: every badge but E16, five packs of what others see, one item for each of a pack's places", () => {
     const count = (slot: string) => Object.keys(CLAN_ITEMS).filter((id) => slotOf(id) === slot).length;
-    assert.deepStrictEqual(["fx", "shape", "tag", "badge", "row", "card"].map(count), [24, 12, 17, 15, 12, 5]);
+    assert.deepStrictEqual(["fx", "shape", "tag", "badge", "row", "pin"].map(count), [24, 12, 17, 15, 12, 4]);
+    // (out since 2026-12-14: room cards, chat bubbles, voice messages, lounges, entrances, win effects)
+    assert.deepStrictEqual(["card", "bubble", "voice", "lounge", "enter", "win"].map(count), [0, 0, 0, 0, 0, 0]);
     assert.strictEqual(CLAN_ITEMS["badge.16"], undefined);
     assert.deepStrictEqual(Object.keys(CLAN_PACKS), ["royal_gold", "aurora_neon", "inferno", "moon_wolf", "rose_royale"]);
     for (const [pack, items] of Object.entries(CLAN_PACKS)) {
       for (const id of items) {
         assert.ok(CLAN_SLOTS.includes(slotOf(id)), id);
-        if (!id.endsWith(pack)) assert.ok(CLAN_ITEMS[id], id); // (only its banner, page and lounge are the pack's own)
+        if (!id.endsWith(pack)) assert.ok(CLAN_ITEMS[id], id); // (only its banner and page are the pack's own)
       }
+      assert.deepStrictEqual(items.map(slotOf), ["color", "fx", "shape", "badge", "tag", "row", "banner", "page"]);
       assert.strictEqual(new Set(items.map(slotOf)).size, items.length, pack);
       assert.ok(clanPriceOf(`pack.${pack}`));
     }

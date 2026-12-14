@@ -1,6 +1,5 @@
 import type { Client, Room } from "colyseus";
 import { vipLevel } from "../accounts.js";
-import { clanEntrances } from "../clanPro.js";
 import { emojisOpen } from "./perks.js";
 import { isChatMuted } from "./moderate.js";
 import { Throws } from "../throws.js";
@@ -45,7 +44,6 @@ export class TableTalk {
     private channelOf: (client: Client) => string = () => "",
     private seatById?: (id: string) => Face | undefined, // any seat, bots too (else: the players at my table)
   ) {
-    clanEntrances(room);
     room.onMessage("chat", (client, msg: { text?: unknown }) => this.chat(client, msg?.text));
     room.onMessage("typing", (client, msg: { on?: unknown }) => {
       const seat = this.seatOf(client);

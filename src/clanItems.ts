@@ -27,33 +27,24 @@ export const CLAN_ITEMS: Record<string, ClanPrice> = Object.fromEntries([
   ...numbered("tag", 1, 17, (n) => (n === 1 ? coins(0) : coins(5000))),
   ...numbered("badge", 1, 15, (n) => (n === 1 ? coins(0) : coins(5000))),
   ...numbered("row", 1, 12, () => coins(8000)),
-  ...numbered("card", 1, 5, () => coins(5000)),
   ...numbered("banner", 1, 12, () => diamonds(100)),
-  ...numbered("bubble", 1, 11, () => coins(8000)),
-  ...numbered("voice", 1, 4, () => coins(5000)),
   ...numbered("pin", 1, 4, () => coins(5000)),
-  ...numbered("lounge", 1, 6, () => diamonds(200)),
   ...numbered("wallet", 1, 7, () => coins(5000)),
   ...numbered("chest", 1, 6, () => coins(8000)),
-  ...numbered("enter", 1, 8, () => diamonds(150)),
-  ...numbered("win", 1, 8, () => diamonds(150)),
 ]);
 
-const pack = (id: string, color: string, fx: number, shape: string, badge: number, tag: number, row: number, bubble: number, voice: number, pin: number) => [
+const pack = (id: string, color: string, fx: number, shape: string, badge: number, tag: number, row: number) => [
   id,
-  [
-    `color.${color}`, `fx.${fx}`, `shape.${shape}`, `badge.${badge}`, `tag.${tag}`, `row.${row}`, `bubble.${bubble}`, `voice.${voice}`, `pin.${pin}`,
-    `banner.${id}`, `page.${id}`, `lounge.${id}`, // (made for the pack: not sold alone)
-  ],
+  [`color.${color}`, `fx.${fx}`, `shape.${shape}`, `badge.${badge}`, `tag.${tag}`, `row.${row}`, `banner.${id}`, `page.${id}`], // (banner, page: made for the pack, not sold alone)
 ] as [string, string[]];
 
-/** The five packs: one look for the clan's page, banner, chat, pinned messages and lounge. */
+/** The five packs: one look for what others see of the clan (its emblem, tag, badge, row, banner and page). */
 export const CLAN_PACKS: Record<string, string[]> = Object.fromEntries([
-  pack("royal_gold", "gold", 7, "crest", 4, 2, 3, 2, 1, 1),
-  pack("aurora_neon", "aurora", 2, "octagon", 8, 4, 2, 5, 2, 3),
-  pack("inferno", "inferno", 10, "flame", 9, 11, 4, 7, 3, 2),
-  pack("moon_wolf", "moon", 11, "wolf", 5, 8, 5, 4, 2, 1),
-  pack("rose_royale", "rose", 8, "burst", 14, 15, 7, 10, 1, 2),
+  pack("royal_gold", "gold", 7, "crest", 4, 2, 3),
+  pack("aurora_neon", "aurora", 2, "octagon", 8, 4, 2),
+  pack("inferno", "inferno", 10, "flame", 9, 11, 4),
+  pack("moon_wolf", "moon", 11, "wolf", 5, 8, 5),
+  pack("rose_royale", "rose", 8, "burst", 14, 15, 7),
 ]);
 export const PACK_PRICE = diamonds(800);
 
@@ -65,4 +56,5 @@ export const clanPriceOf = (id: string): ClanPrice | undefined => (id.startsWith
 
 /** What a clan may wear in each place: an item's id starts with its place. */
 export const slotOf = (id: string) => id.split(".")[0];
-export const CLAN_SLOTS = ["color", "fx", "shape", "tag", "badge", "row", "card", "banner", "page", "bubble", "voice", "pin", "lounge", "wallet", "chest", "enter", "win"];
+export const CLAN_SLOTS = ["color", "fx", "shape", "tag", "badge", "row", "banner", "page", "pin", "wallet", "chest"];
+// (Out of the store since 2026-12-14, and off every clan: room cards, chat bubbles, voice messages, lounges, entrances, win effects.)

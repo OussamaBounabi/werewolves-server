@@ -428,6 +428,12 @@ describe("WerewolfRoom", () => {
       await waitFor(() => room.state.players.get(ids[4])!.voteBonus === 2);
       await new Promise((res) => setTimeout(res, 100));
       assert.strictEqual(room.state.players.get(ids[4])!.voteBonus, 2);
+      assert.deepStrictEqual(r.animView().punished, [ids[4]]); // (his button: take it back)
+      anim({ do: "punish", targetId: ids[4], on: false });
+      await waitFor(() => room.state.players.get(ids[4])!.voteBonus === 0);
+      assert.deepStrictEqual(r.animView().punished, []);
+      anim({ do: "punish", targetId: ids[4] }); // (and again)
+      await waitFor(() => room.state.players.get(ids[4])!.voteBonus === 2);
       // The raven chooses as the vote begins (not at night).
       const raven = table.find((c: any) => r.powerOf(c.sessionId) === "raven");
       const turn = raven.waitForMessage("mark_turn");
@@ -459,6 +465,7 @@ describe("WerewolfRoom", () => {
       // The next day: a vote that puts someone out; the night by itself a moment later.
       r.startDay();
       await waitFor(() => views[1]?.phase === "day" && r.anim.stage === "talk");
+      assert.deepStrictEqual([...r.anim.open], [ids[2]]); // the mayor's mic opens with the day
       anim({ do: "vote", targetId: ids[0] });
       await waitFor(() => r.anim.stage === "marks"); // (a new day: the raven again)
       raven.send("mark", { targetId: ids.find((id: string) => id !== raven.sessionId) });
@@ -468,8 +475,9 @@ describe("WerewolfRoom", () => {
         else if (r.anim.voter) r.anim.confirm(r.anim.voter, ids[5]);
         else break;
       }
-      await waitFor(() => r.anim.stage === "after" || room.state.phase === "reveal", 3_000);
-      await waitFor(() => room.state.phase === "night" || room.state.phase === "gameover", 8_000);
+      // (ids[5]'s card is dealt at random: the last wolf ends the game, a hunter shoots first)
+      await waitFor(() => r.anim.stage === "after" || room.state.phase !== "day", 3_000);
+      await waitFor(() => ["night", "gameover", "hunter"].includes(room.state.phase), 8_000);
     });
 
     it("support: who the animator is; another one elected at once", async () => {
@@ -529,7 +537,7 @@ describe("WerewolfRoom", () => {
       assert.strictEqual(room.state.players.get(purple.sessionId)!.alive, false);
     });
 
-    it("the purple wolf: his keeper leaving makes him a wolf like the others; the last two, his keeper killed: the wolves win", async function () {
+    it("the purple wolf: his keeper leaving (or put out) makes him a wolf like the others; the last two, his keeper killed: the wolves win", async function () {
       this.timeout(40_000);
       const { room, byRole, clients } = await startGame(MIX, 6);
       const r = room as any;
@@ -539,6 +547,11 @@ describe("WerewolfRoom", () => {
       r.kill(keeper.sessionId, "quit"); // left the game: he lives, his heart his own again
       assert.deepStrictEqual([r.isAlive(purple.sessionId), r.hearts.has(purple.sessionId)], [true, false]);
       assert.ok(r.privateLogs.get(purple.sessionId).some((e: any) => e.type === "heart_free"));
+      // The same when the animator puts his keeper out.
+      const keeper3 = clients.find((c: any) => c !== purple && c !== keeper && r.roles.get(c.sessionId) === "villager");
+      r.giveHeart(purple.sessionId, keeper3.sessionId);
+      r.kill(keeper3.sessionId, "animator");
+      assert.deepStrictEqual([r.isAlive(purple.sessionId), r.hearts.has(purple.sessionId)], [true, false]);
       r.completeVote(purple.sessionId, [purple.sessionId], "vote"); // the vote kills him now
       assert.strictEqual(r.isAlive(purple.sessionId), false);
       // Another game: only the purple wolf and his keeper left, the keeper killed by night.
