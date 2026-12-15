@@ -689,7 +689,7 @@ describe("WerewolfRoom", () => {
     host.send("settings", { roundSeconds: 90, maxPlayers: 99, roomType: "friends", witch: false });
     await waitFor(() => room.state.roundSeconds === 90);
     assert.notStrictEqual(room.state.maxPlayers, 12); // the guest's change was ignored
-    assert.strictEqual(room.state.maxPlayers, 16); // clamped
+    assert.strictEqual(room.state.maxPlayers, 20); // clamped
     assert.strictEqual(room.state.roomType, "friends");
     assert.strictEqual(room.state.witch, false);
     host.send("settings", { roundSeconds: 45, stepSeconds: 30 }); // 45: not a 10s/30s-step value

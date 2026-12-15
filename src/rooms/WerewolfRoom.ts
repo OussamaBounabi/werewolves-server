@@ -176,7 +176,7 @@ const DROP_ORDER: readonly Special[] = [
 const ROOM_TYPES = ["public", "friends", "private", "clan"];
 const ROUND_OPTIONS = [10, ...Array.from({ length: 40 }, (_, i) => (i + 1) * 30)]; // 10s, 30s … 20min
 const MIN_PLAYERS = 4;
-const MAX_PLAYERS = 16;
+const MAX_PLAYERS = 20;
 const STEP_OPTIONS = [10, 20, 30, 40, 50, 60]; // night steps, votes, the hunter's shot, the mayor's succession
 const START_MS = 10_000; // the countdown before the game starts
 const RECONNECT_SECONDS = 1200; // a dropped player's seat is held 20 minutes, then he dies
