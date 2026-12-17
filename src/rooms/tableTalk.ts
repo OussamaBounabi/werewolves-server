@@ -71,7 +71,7 @@ export class TableTalk {
 
   /** A line from support, to every table. */
   say(text: string) {
-    const line: Line = { from: "admin", name: "PlayRoom", avatar: 0, frame: 0, vip: "admin", text, at: Date.now(), uid: "" };
+    const line: Line = { from: "admin", name: "PlayMo", avatar: 0, frame: 0, vip: "admin", text, at: Date.now(), uid: "" };
     const channels = new Set(["", ...this.channels.keys(), ...this.room.clients.map((c) => this.channelOf(c))]);
     for (const channel of channels) {
       const lines = this.channels.get(channel) ?? [];

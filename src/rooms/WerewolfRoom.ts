@@ -4677,7 +4677,7 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
 
   /** A line from support, to everyone in the room (the living, the dead, the pack, those watching). */
   adminSay(text: string) {
-    const line: ChatLine = { from: "admin", name: "PlayRoom", uid: "", avatar: 0, frame: 0, vip: "admin", text, at: Date.now(), wolvesOnly: false };
+    const line: ChatLine = { from: "admin", name: "PlayMo", uid: "", avatar: 0, frame: 0, vip: "admin", text, at: Date.now(), wolvesOnly: false };
     this.chatLog.push(line);
     this.broadcast("chat", line);
   }

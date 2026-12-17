@@ -1360,7 +1360,7 @@ export async function grantAllAvatars(email: string) {
 }
 
 /** For now, every new player starts with a gift. Given once, soon after his account appears. */
-const WELCOME_GIFT = { coins: 1_000, diamonds: 100 };
+const WELCOME_GIFT = { coins: 500, diamonds: 20 }; // (his choice for the Play release, 2026-12-17)
 const WELCOME_EVERY_MS = 10_000;
 
 /** The game server calls this once, at start: new accounts get their welcome gift (those it missed while down, too). */

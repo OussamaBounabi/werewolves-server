@@ -418,7 +418,7 @@ export async function sendScheduled() {
     if (s.push) {
       const all = await (await db()).collection("users").getFullList({ fields: "id,pushTokens", batch: 2000 });
       const phones = all.filter((u) => Array.isArray(u.pushTokens) && u.pushTokens.length > 0);
-      void pushToUsers(phones.map((u) => u.id), { sender: "support", title: "PlayRoom", body: (s.en || s.fr || s.ar).slice(0, 300) }).catch(() => {});
+      void pushToUsers(phones.map((u) => u.id), { sender: "support", title: "PlayMo", body: (s.en || s.fr || s.ar).slice(0, 300) }).catch(() => {});
     }
   }
 }
