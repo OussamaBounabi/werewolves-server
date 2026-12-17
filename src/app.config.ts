@@ -15,6 +15,7 @@ import {
   setGroupAdmin,
 } from "./groups.js";
 import { addStaffPhone } from "./staffPush.js";
+import { AdError, adState, noAdDay, rewardCallback } from "./ads.js";
 import { blockedAmong, deleteAccount, signedIn } from "./accounts.js";
 import { addClanEvent, announce as clanAnnounce, buyClanItem, deleteClanEvent, newPoll, pinSecond, sponsorClan, stopSponsoring, votePoll, wearClanItem, wearClanPack } from "./clanPro.js";
 import {
@@ -141,7 +142,7 @@ function statusFor(e: unknown) {
   if (e instanceof AuthError) return 401;
   if (e instanceof ClanError || e instanceof GroupError || e instanceof FlameError || e instanceof StoryError || e instanceof CallError) return 409;
   if (e instanceof ProfileError) return e.status;
-  if (e instanceof StoreError || e instanceof ClaimError) return 409;
+  if (e instanceof StoreError || e instanceof ClaimError || e instanceof AdError) return 409;
   console.error("account request failed", e);
   return 500;
 }
@@ -471,6 +472,28 @@ const server = defineServer({
     }),
     // His own profile (Authorization: Bearer <ID token>, body { name?, avatar?, frame?, username? }): the name once
     // a day, owned or free avatars and frames, a username only if he has none. Answers the profile as it is now.
+    // Google's signed word that a rewarded video was watched (src/ads.ts); 403 when the signature doesn't check out.
+    api_ads_reward: createEndpoint("/api/ads/reward", { method: "GET" }, async (ctx) => {
+      const query = new URL(ctx.request?.url ?? "http://x/").search.slice(1);
+      if (!(await rewardCallback(query).catch(() => false))) throw ctx.error(403, { error: "not signed" });
+      return { ok: true };
+    }),
+    // Ads for the player (Authorization: Bearer <ID token>): "state" (Watch & Earn's day, coin videos left), "noad"
+    // (today's Watch & Earn day when AdMob had no video).
+    ...Object.fromEntries(
+      ([["state", adState], ["noad", noAdDay]] as [string, (t: string) => Promise<unknown>][]).map(([name, run]) => [
+        `api_ads_${name}`,
+        createEndpoint(`/api/ads/${name}`, { method: "POST" }, async (ctx) => {
+          const token = bearer(ctx);
+          if (!token) throw ctx.error(400, { error: "missing token" });
+          try {
+            return (await run(token)) as Record<string, unknown>;
+          } catch (e) {
+            throw ctx.error(statusFor(e), { error: (e as Error).message });
+          }
+        }),
+      ]),
+    ),
     // The player deletes his account for good (src/accounts.ts: deleteAccount).
     api_account_delete: createEndpoint("/api/account/delete", { method: "POST" }, async (ctx) => {
       const token = bearer(ctx);

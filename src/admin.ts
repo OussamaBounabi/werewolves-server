@@ -77,6 +77,8 @@ export function publicConfig() {
     switches: s.switches,
     daily: s.daily,
     wheel: s.wheel,
+    ads: s.ads,
+    watchEarn: s.watchEarn,
     clan: { price: s.clan.price, rename: s.clan.rename, minLevel: s.clan.minLevel, levels: s.clan.levels, proLevels: s.clan.proLevels },
     clanStore: {
       items: CLAN_STORE_IDS.map((id) => ({ id, ...(s.clanStore.prices[id] ?? clanPriceOf(id)!), hidden: s.clanStore.hidden.includes(id) })),

@@ -262,6 +262,33 @@ export const BOT_GAMES = ["rummy", "domino", "billiard", "chess", "ludo", "guess
 /** A word the owner added to Imposter (its category and three languages). */
 export type ExtraWord = { id: string; cat: string; en: string; fr: string; ar: string };
 
+/** One day of Watch & Earn: any of these (0: none). [avatar]: an avatar id, given if he hasn't it yet. */
+export type WatchGift = { coins: number; diamonds: number; avatar: number; vipDays: number; proDays: number };
+
+/** Ads' numbers (ads.ts), the owner's (admin app). */
+export type AdSettings = {
+  coins: number; // a coin video's coins
+  coinVideos: number; // coin videos a day
+  saves: number; // Watch & Earn's missed days forgiven a month
+  vipSaves: number; // for a VIP
+  noAds: number; // days a month taken without a video, when AdMob had none
+  gap: number; // seconds between two full-screen ads (the app)
+  freeGames: number; // a new player's first games without them (the app)
+};
+
+export const AD_SETTINGS: AdSettings = { coins: 100, coinVideos: 5, saves: 1, vipSaves: 2, noAds: 3, gap: 180, freeGames: 2 };
+
+const none = { coins: 0, diamonds: 0, avatar: 0, vipDays: 0, proDays: 0 };
+/** The usual 30 days: coins growing, diamonds every 5th day, more diamonds on 7, 14 and 21 (where his own avatars will
+ * go once drawn), 7 days of VIP Pro on the 30th. */
+export const WATCH_EARN: WatchGift[] = Array.from({ length: 30 }, (_, i) => {
+  const day = i + 1;
+  if (day === 30) return { ...none, proDays: 7 };
+  if (day % 7 === 0) return { ...none, diamonds: 10 * (day / 7) + 10 };
+  if (day % 5 === 0) return { ...none, diamonds: day };
+  return { ...none, coins: 100 + 20 * (day - 1) };
+});
+
 /** What the owner sets in the admin app: anything left out is the usual (SETTINGS). */
 export type Settings = {
   switches: Record<SwitchId, boolean>;
@@ -279,6 +306,8 @@ export type Settings = {
   mysteryOff: string[]; // Mystery Item's things taken out
   throwPrices: Record<Throwable, number>; // coins for each thing thrown at a player's avatar (throws.ts)
   throwsFor: ThrowsFor; // who may throw
+  ads: AdSettings;
+  watchEarn: WatchGift[]; // Watch & Earn's 30 days
 };
 
 /** What a player can throw at another's avatar, in any room (the apps have their pictures under these names). */
@@ -304,6 +333,8 @@ export const SETTINGS: Settings = {
   mysteryOff: [],
   throwPrices: THROW_PRICES,
   throwsFor: "pro",
+  ads: AD_SETTINGS,
+  watchEarn: WATCH_EARN,
 };
 
 /** The settings in force: the owner's, the usual for anything he left out. */
@@ -314,6 +345,7 @@ export const settingsNow = (saved: Partial<Settings> | null): Settings => ({
   clan: { ...SETTINGS.clan, ...(saved?.clan ?? {}) },
   clanStore: { ...SETTINGS.clanStore, ...(saved?.clanStore ?? {}) },
   bots: { ...SETTINGS.bots, ...(saved?.bots ?? {}) },
+  ads: { ...SETTINGS.ads, ...(saved?.ads ?? {}) },
 });
 
 const gift = (g: any): Gift => ({ coins: int(g?.coins, 0, 1_000_000), diamonds: int(g?.diamonds, 0, 100_000) });
@@ -354,6 +386,18 @@ export function cleanSettings(v: any, saved: Partial<Settings> | null): Partial<
     if (prizes.length !== 8 || prizes.some((p: Prize | null) => !p)) throw new Error("eight prizes");
     if (!prizes.some((p: Prize) => p.weight > 0)) throw new Error("weights");
     return { prizes, price: int(w.price, 1, 10_000), free: int(w.free, 0, 10), vipFree: int(w.vipFree, 0, 10) };
+  });
+  set("ads", (a) => ({
+    coins: int(a?.coins, 0, 1_000_000), coinVideos: int(a?.coinVideos, 0, 50), saves: int(a?.saves, 0, 31),
+    vipSaves: int(a?.vipSaves, 0, 31), noAds: int(a?.noAds, 0, 31), gap: int(a?.gap, 0, 3600), freeGames: int(a?.freeGames, 0, 100),
+  }));
+  set("watchEarn", (w) => {
+    const days = (Array.isArray(w) ? w : []).slice(0, 30).map((g: any): WatchGift => ({
+      coins: int(g?.coins, 0, 1_000_000), diamonds: int(g?.diamonds, 0, 100_000),
+      avatar: g?.avatar && isAvatar(g.avatar) ? g.avatar : 0, vipDays: int(g?.vipDays, 0, 365), proDays: int(g?.proDays, 0, 365),
+    }));
+    if (days.length !== 30) throw new Error("thirty days");
+    return days;
   });
   set("clan", (c) => {
     const levels = (Array.isArray(c?.levels) ? c.levels : []).slice(0, 7).map((x: unknown) => int(x, 0, 100_000_000));
