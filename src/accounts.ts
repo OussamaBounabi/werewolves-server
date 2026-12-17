@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { initializeApp } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
 import PocketBase, { BaseAuthStore, ClientResponseError, getTokenPayload, isTokenExpired, type RecordModel } from "pocketbase";
-import { pushTo } from "./push.js";
+import { firebaseAdmin, pushTo } from "./push.js";
 import { vanishChats } from "./chat.js";
 import { dropOldFlames } from "./flames.js";
 import { dropOldStories } from "./stories.js";
@@ -12,7 +12,8 @@ import { AVATARS, avatarIds, FRAMES, frameIds, FREE_AVATARS } from "./avatars.js
 import { claimable, DAILY_BONUS, dayKey, weekKey, type Counters } from "./missions.js";
 import { atNight, reached } from "./achievements.js";
 import { clanProTick, refreshAllPro, refreshProOf } from "./clanPro.js";
-import { clanWeek, dropClosedRoomLines } from "./clans.js";
+import { ClanError, clanWeek, dropClosedRoomLines, leaveClan } from "./clans.js";
+import { leaveGroup } from "./groups.js";
 import { BOOST_MS, dailyNext, dailyTaken, freeSpins, spin } from "./daily.js";
 import {
   eventFactor, hasBadWord, missionsNow, prizeFor, settingsNow, storeNow, type ChestPlan, type GameEvent, type MissionPlan, type Moderator, type RewardTier,
@@ -260,6 +261,24 @@ async function ensurePlayer(user: FirebaseUser, first?: () => { username: string
 }
 
 /** How long a PocketBase token from the exchange lasts: no longer than a Firebase ID token does. */
+/**
+ * The player deletes his account (Google Play's rule): out of his clan and groups the usual way (they keep a leader),
+ * then his record, which takes everything of his with it (pb_migrations: cascadeDelete), then his Firebase login.
+ * A phone ban stays (device_bans keeps the phone, only its link to him goes).
+ */
+export async function deleteAccount(idToken: string) {
+  const { uid } = await signedIn(idToken);
+  await leaveClan(idToken).catch((e) => { if (!(e instanceof ClanError)) throw e; }); // (none: nothing to leave)
+  const client = await db();
+  for (const { group } of await client.collection("group_members").getFullList({ filter: client.filter("user = {:uid} && invited = false", { uid }), fields: "group" }))
+    await leaveGroup(idToken, group);
+  await client.collection("users").delete(uid).catch((e) => { if (!notFound(e)) throw e; });
+  const app = firebaseAdmin();
+  if (!app) throw new Error("no Firebase service account");
+  await getAuth(app).deleteUser(uid).catch((e) => { if (e?.code !== "auth/user-not-found") throw e; });
+  return { ok: true };
+}
+
 export const EXCHANGE_TOKEN_SECONDS = 60 * 60;
 
 /**

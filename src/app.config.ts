@@ -15,7 +15,7 @@ import {
   setGroupAdmin,
 } from "./groups.js";
 import { addStaffPhone } from "./staffPush.js";
-import { blockedAmong, signedIn } from "./accounts.js";
+import { blockedAmong, deleteAccount, signedIn } from "./accounts.js";
 import { addClanEvent, announce as clanAnnounce, buyClanItem, deleteClanEvent, newPoll, pinSecond, sponsorClan, stopSponsoring, votePoll, wearClanItem, wearClanPack } from "./clanPro.js";
 import {
   defineServer,
@@ -471,6 +471,16 @@ const server = defineServer({
     }),
     // His own profile (Authorization: Bearer <ID token>, body { name?, avatar?, frame?, username? }): the name once
     // a day, owned or free avatars and frames, a username only if he has none. Answers the profile as it is now.
+    // The player deletes his account for good (src/accounts.ts: deleteAccount).
+    api_account_delete: createEndpoint("/api/account/delete", { method: "POST" }, async (ctx) => {
+      const token = bearer(ctx);
+      if (!token) throw ctx.error(400, { error: "missing token" });
+      try {
+        return await deleteAccount(token);
+      } catch (e) {
+        throw ctx.error(statusFor(e), { error: (e as Error).message });
+      }
+    }),
     api_profile: createEndpoint("/api/profile", { method: "POST" }, async (ctx) => {
       const token = bearer(ctx);
       if (!token) throw ctx.error(400, { error: "missing token" });

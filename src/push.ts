@@ -4,16 +4,24 @@
  * service-account.json next to package.json, or FIREBASE_SERVICE_ACCOUNT (its JSON). Without one nothing is pushed.
  */
 import { existsSync, readFileSync } from "node:fs";
-import { cert, initializeApp } from "firebase-admin/app";
+import { cert, initializeApp, type App } from "firebase-admin/app";
 import { getMessaging, type Messaging } from "firebase-admin/messaging";
 
+let admin: App | null | undefined;
 let messaging: Messaging | null | undefined;
+
+/** Firebase with the service account (null without one): notifications, and deleting a player's login. */
+export function firebaseAdmin() {
+  if (admin !== undefined) return admin;
+  const json = process.env.FIREBASE_SERVICE_ACCOUNT
+    ?? (existsSync("service-account.json") ? readFileSync("service-account.json", "utf8") : "");
+  return (admin = json ? initializeApp({ credential: cert(JSON.parse(json)) }, "push") : null);
+}
 
 function fcm() {
   if (messaging !== undefined) return messaging;
-  const json = process.env.FIREBASE_SERVICE_ACCOUNT
-    ?? (existsSync("service-account.json") ? readFileSync("service-account.json", "utf8") : "");
-  messaging = json ? getMessaging(initializeApp({ credential: cert(JSON.parse(json)) }, "push")) : null;
+  const app = firebaseAdmin();
+  messaging = app ? getMessaging(app) : null;
   if (!messaging) console.warn("push: no Firebase service account, no notifications");
   return messaging;
 }
