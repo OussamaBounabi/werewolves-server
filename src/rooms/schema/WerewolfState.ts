@@ -51,7 +51,7 @@ export const WerewolfState = schema({
   mayor: t.boolean().default(true), // play with a mayor (elected as the game opens, before night 1)
   talkingSeer: t.boolean().default(false), // the village hears which role the seer (or triple face) saw
   talkingDetective: t.boolean().default(false), // the village hears the detective's verdict
-  seatNumbers: t.boolean().default(false), // "(3) Karim": each player's number by his name, to talk about him
+  seatNumbers: t.boolean().default(false), // numbers instead of names: each seat named by its number for the game
   protectorShield: t.boolean().default(true), // the protected player can't be infected, and the red wolf's spell on him breaks
   narrator: t.boolean().default(false), // at dawn the village is told what the night hid: a save, a blocked attack, an infection
   cupid: t.boolean().default(false),

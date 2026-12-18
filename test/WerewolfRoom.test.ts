@@ -2193,6 +2193,14 @@ describe("WerewolfRoom", () => {
     await waitFor(() => room.state.seatNumbers === true);
   });
 
+  it("seat numbers: the game names every seat by its number (the host 1), the names come back when it ends", async () => {
+    const { room, clients } = await startGame({ ...ONE_OF_EACH, seatNumbers: true });
+    const names = () => clients.map((c: any) => room.state.players.get(c.sessionId)!.name);
+    assert.deepStrictEqual(names(), ["1", "2", "3", "4", "5"]);
+    (room as any).endGame(null);
+    assert.ok(names().every((n: string) => !/^\d$/.test(n)));
+  });
+
   it("a day that ends on a tie gets 30 more seconds, once; still tied, nobody goes", async () => {
     const { room, clients } = await startGame();
     const r = room as any;

@@ -1224,10 +1224,27 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
     this.chatLog = [];
     this.deadChatLog = [];
     this.broadcast("events", []);
+    this.numberSeats();
     gameStarted("werewolf"); // (the admin app's numbers)
     if (this.animMode) this.startAnimatorVote();
     else this.deal();
     this.updateListing();
+  }
+
+  /** Seats' real names while the game plays with numbers instead (seatNumbers): given back when it ends. */
+  private realNames = new Map<string, string>();
+
+  /** "Numbers instead of names": each seat is named by its number (the host 1, then round the table) for the whole game,
+   * so the chat, the log, the narrator and every power's list say numbers. */
+  private numberSeats() {
+    if (!this.state.seatNumbers) return;
+    const ids = [...this.state.players.keys()];
+    const host = Math.max(0, ids.indexOf(this.state.hostId));
+    ids.forEach((id, i) => {
+      const p = this.state.players.get(id)!;
+      this.realNames.set(id, p.name);
+      p.name = String(((i - host + ids.length) % ids.length) + 1);
+    });
   }
 
   private deal() {
@@ -5189,6 +5206,11 @@ export class WerewolfRoom extends Room<{ state: WerewolfState; metadata: Meta }>
 
   /** A null winner means the room ran out of time: nobody wins. The room then closes after a visible 60s. */
   private endGame(winner: Winner | null) {
+    for (const [id, name] of this.realNames) {
+      const p = this.state.players.get(id);
+      if (p) p.name = name; // (the names back: who was who)
+    }
+    this.realNames.clear();
     this.state.phase = "gameover";
     this.anim?.close();
     this.animGoneTimer?.clear();
