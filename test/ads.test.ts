@@ -22,6 +22,11 @@ describe("ads", () => {
     // last month's saves don't count
     assert.strictEqual(watchToday({ day: 4, at: "d-2026-11-30", saveMonth: "2026-11", saves: 1 }, false, a, 30, at(2)).day, 5);
     assert.strictEqual(watchToday({ day: 30, at: "d-2026-12-01" }, false, a, 30, at(2)).day, 1);
+    // no video for days: each day he waited doesn't count as missed (no save used), and he can still take today's
+    const waited = { day: 4, at: "d-2026-12-01", waited: "d-2026-12-05" };
+    assert.deepStrictEqual(watchToday(waited, false, a, 30, at(6)), { taken: false, day: 5, uses: 0, savesLeft: 1 });
+    assert.deepStrictEqual(watchToday(waited, false, a, 30, at(5, 20)), { taken: false, day: 5, uses: 0, savesLeft: 1 });
+    assert.strictEqual(watchToday(waited, false, a, 30, at(8)).day, 1); // two days without trying: past his save
   });
 
   it("coin videos: so many a day", () => {

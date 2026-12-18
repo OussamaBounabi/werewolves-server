@@ -4,8 +4,8 @@
  * - Watch & Earn: one video a day for settings.watchEarn's 30 gifts in a row (after the 30th, the 1st again). A missed day
  *   uses one of his streak saves this month (settings.ads.saves, vipSaves for a VIP); with none left he starts at day 1.
  * Google itself tells us a video was watched (server-side verification, GET /api/ads/reward, signed): the app can't fake
- * it. When AdMob has no video for him, the app asks for the day anyway (POST /api/ads/noad): Watch & Earn only,
- * settings.ads.noAds times a month. Days and months are Algeria's (missions.ts).
+ * it. When AdMob has no video for him, the app says so (POST /api/ads/noad): no gift, but that day doesn't break his
+ * streak (he waits for a video, days on end if need be). Days and months are Algeria's (missions.ts).
  */
 import { createPublicKey, verify, type KeyObject } from "node:crypto";
 import { db, forPlayer, grantVip, ledger, settings, signedIn } from "./accounts.js";
@@ -18,7 +18,7 @@ export class AdError extends Error {}
 export type AdState = {
   day?: number; at?: string; // Watch & Earn: the day he took last (1–30), and when ("d-2026-12-17")
   saveMonth?: string; saves?: number; // streak saves used this month ("2026-12")
-  noadMonth?: string; noads?: number; // days taken without a video this month
+  waited?: string; // the last day he asked and AdMob had no video ("d-2026-12-17"): his streak waits with him
   coinDay?: string; coinVideos?: number; // coin videos today
 };
 
@@ -33,7 +33,9 @@ export function watchToday(s: AdState | null | undefined, vip: boolean, a: AdSet
   const savesLeft = Math.max(0, (vip ? a.vipSaves : a.saves) - used);
   const last = Number(s?.day) || 0;
   if (s?.at === today && last) return { taken: true, day: last, uses: 0, savesLeft };
-  const missed = s?.at && last ? dayNumber(today) - dayNumber(s.at) - 1 : Infinity;
+  // Missed days count from his last day taken, or the last he waited for a video if later.
+  const from = s?.at && s.waited && s.waited > s.at ? s.waited : s?.at;
+  const missed = from && last ? Math.max(0, dayNumber(today) - dayNumber(from) - 1) : Infinity;
   const keep = missed <= savesLeft;
   return { taken: false, day: keep ? (last % days) + 1 : 1, uses: keep ? missed : 0, savesLeft: keep ? savesLeft - missed : savesLeft };
 }
@@ -52,7 +54,7 @@ export async function adState(idToken: string) {
 }
 
 /** Watch & Earn's gift of today, his. */
-async function giveWatch(uid: string, noAd: boolean) {
+async function giveWatch(uid: string) {
   const { ads: a, watchEarn } = settings();
   const gift = await forPlayer(uid, async () => {
     const client = await db();
@@ -61,8 +63,6 @@ async function giveWatch(uid: string, noAd: boolean) {
     const w = watchToday(s, u.vip === true, a, watchEarn.length);
     if (w.taken) throw new AdError("taken");
     const month = monthOf(Date.now());
-    const noads = s.noadMonth === month ? Number(s.noads) || 0 : 0;
-    if (noAd && noads >= a.noAds) throw new AdError("no more");
     const gift = watchEarn[w.day - 1];
     const owns: number[] = u.avatars ?? [];
     const next: AdState = {
@@ -70,7 +70,6 @@ async function giveWatch(uid: string, noAd: boolean) {
       day: w.day,
       at: dayKey(),
       ...(w.uses ? { saveMonth: month, saves: (s.saveMonth === month ? Number(s.saves) || 0 : 0) + w.uses } : {}),
-      ...(noAd ? { noadMonth: month, noads: noads + 1 } : {}),
     };
     const batch = client.createBatch();
     batch.collection("users").update(uid, {
@@ -108,10 +107,15 @@ function giveCoins(uid: string) {
   });
 }
 
-/** AdMob had no video for him: today's Watch & Earn day anyway, a few times a month. */
+/** AdMob had no video for him: no gift, but today won't count as missed (he takes it once a video comes). */
 export async function noAdDay(idToken: string) {
   const { uid } = await signedIn(idToken);
-  return giveWatch(uid, true);
+  await forPlayer(uid, async () => {
+    const client = await db();
+    const { ads } = await client.collection("users").getOne(uid, { fields: "ads" });
+    await client.collection("users").update(uid, { ads: { ...(ads ?? {}), waited: dayKey() } });
+  });
+  return { waited: true };
 }
 
 // ---- Google's signed callback ----
@@ -162,7 +166,7 @@ export async function rewardCallback(query: string): Promise<boolean> {
   seen.set(tx, now);
   try {
     if (kind === "coins") await giveCoins(uid);
-    else if (kind === "watch") await giveWatch(uid, false);
+    else if (kind === "watch") await giveWatch(uid);
   } catch (e) {
     if (!(e instanceof AdError)) console.warn("ads: reward failed", uid, kind, e);
   }

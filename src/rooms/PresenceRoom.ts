@@ -1,6 +1,6 @@
-import { Room, Client, ServerError } from "colyseus";
+import { Room, Client, ServerError, matchMaker } from "colyseus";
 import { accountFor, accountsEnabled, appearsOffline, BanError } from "../accounts.js";
-import { appClosed, appOpened, isHidden, setHidden } from "../presence.js";
+import { appClosed, appOpened, isHidden, roomsOf, setHidden } from "../presence.js";
 import { seen } from "../metrics.js";
 import { holdSeat } from "./abandoned.js";
 
@@ -10,6 +10,29 @@ let presence: PresenceRoom | null = null; // (one room holds every app)
 /** A player just banned: his app is put out of the presence room, finds the ban as it joins again, and says so. */
 export function kickFromApp(uid: string) {
   for (const client of presence?.clients ?? []) if (client.auth?.uid === uid) client.leave(4403);
+}
+
+/** Close code for the apps of an account that was just signed in on another phone: they sign out, no reconnecting. */
+export const ELSEWHERE = 4409;
+
+/**
+ * [uid] just signed in on another phone: his other phone's app is put out of here and of its game, each with
+ * [ELSEWHERE]. The game holds his seat as for any dropped connection, and the new phone gets what takes it back (the
+ * seat's reconnection token: the app goes back to it as after a restart). Null: he wasn't seated anywhere.
+ */
+export function signedInElsewhere(uid: string): { roomId: string; token: string; game: string } | null {
+  for (const client of presence?.clients ?? []) if (client.auth?.uid === uid) client.leave(ELSEWHERE);
+  let seat: { roomId: string; token: string; game: string } | null = null;
+  for (const roomId of roomsOf(uid)) {
+    const room = matchMaker.getLocalRoomById(roomId);
+    if (!room) continue;
+    for (const client of [...room.clients]) {
+      if (client.auth?.admin || client.auth?.account?.uid !== uid) continue;
+      seat ??= { roomId, token: client.reconnectionToken, game: room.roomName };
+      room.kickClient(client.sessionId, ELSEWHERE); // (not "consented": onDrop holds the seat)
+    }
+  }
+  return seat;
 }
 
 /**

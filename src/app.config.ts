@@ -46,7 +46,7 @@ import { ImposterRoom } from "./rooms/ImposterRoom.js";
 import { MimicRoom } from "./rooms/MimicRoom.js";
 import { ChessAnalysisRoom } from "./rooms/ChessAnalysisRoom.js";
 import { ClanLoungeRoom } from "./rooms/ClanLoungeRoom.js";
-import { kickFromApp, PresenceRoom } from "./rooms/PresenceRoom.js";
+import { kickFromApp, PresenceRoom, signedInElsewhere } from "./rooms/PresenceRoom.js";
 import { hiddenFriends, onlineCount, roommates, roomsOf, whereIs } from "./presence.js";
 import { todayNow } from "./metrics.js";
 import express from "express";
@@ -55,7 +55,7 @@ import { catalog, legends, playerInfo } from "./guess.js";
 import {
   adminAccounts, adminBan, adminBans, adminNotice, adminPlayer, adminReports, adminRole, adminStats, announce, AuthError, BanError, settings,
   type Staff,
-  buyAvatar, buyCoins, buyFrame, claimAchievement, pushClanLine, setNotify, claimDaily, claimMission, ClaimError, currentPlans, exchangeToken, grantVip, isAdmin, PRO_KICKS, ProfileError, pushMessage, freeCoins, savePushToken, spinWheel,
+  buyAvatar, buyCoins, buyFrame, claimAchievement, pushClanLine, setNotify, claimDaily, claimMission, ClaimError, currentPlans, exchangeToken, grantVip, isAdmin, PRO_KICKS, ProfileError, pushMessage, savePushToken, forgetPushToken, ElsewhereError, spinWheel,
   savePlan, StoreError, supportMedia, supportReply, supportThread, supportThreads, updateProfile, VIP_DIAMONDS, type ProfileChanges,
 } from "./accounts.js";
 import { AVATARS, FRAMES, FREE_AVATARS } from "./avatars.js";
@@ -393,16 +393,6 @@ const server = defineServer({
         throw ctx.error(statusFor(e), { error: (e as Error).message });
       }
     }),
-    // The store's free coins of the day (Authorization: Bearer <ID token>).
-    api_coins_free: createEndpoint("/api/coins/free", { method: "POST" }, async (ctx) => {
-      const token = bearer(ctx);
-      if (!token) throw ctx.error(400, { error: "missing token" });
-      try {
-        return await freeCoins(token);
-      } catch (e) {
-        throw ctx.error(statusFor(e), { error: (e as Error).message });
-      }
-    }),
     // Who I blocked is in this room (Authorization: Bearer <ID token>, body { room }): { names }, before I go in.
     // A VIP Pro's friends who look offline (Authorization: Bearer <ID token>): their real presence.
     api_presence_hidden: createEndpoint("/api/presence/hidden", { method: "POST" }, async (ctx) => {
@@ -454,6 +444,17 @@ const server = defineServer({
       if (!token || typeof push !== "string" || !push || push.length > 400) throw ctx.error(400, { error: "missing token" });
       try {
         await savePushToken(token, push);
+        return { ok: true };
+      } catch (e) {
+        throw ctx.error(statusFor(e), { error: (e as Error).message });
+      }
+    }),
+    // He signs out of this phone: its notifications stop (Authorization: Bearer <ID token>, body { token }).
+    api_push_forget: createEndpoint("/api/push/forget", { method: "POST" }, async (ctx) => {
+      const token = bearer(ctx), push = (ctx.body as { token?: unknown } | undefined)?.token;
+      if (!token || typeof push !== "string" || !push || push.length > 400) throw ctx.error(400, { error: "missing token" });
+      try {
+        await forgetPushToken(token, push);
         return { ok: true };
       } catch (e) {
         throw ctx.error(statusFor(e), { error: (e as Error).message });
@@ -519,11 +520,15 @@ const server = defineServer({
       const idToken = (ctx.body as { idToken?: unknown } | undefined)?.idToken;
       if (typeof idToken !== "string" || !idToken) throw ctx.error(400, { error: "missing idToken" });
       try {
-        const { version, device, lang } = ctx.body as { version?: unknown; device?: unknown; lang?: unknown };
-        return await exchangeToken(idToken, version, device, lang);
+        const { version, device, lang, claim } = ctx.body as { version?: unknown; device?: unknown; lang?: unknown; claim?: unknown };
+        const answer = await exchangeToken(idToken, version, device, lang, claim);
+        // Signed in on this phone, his account was on another: that one is put out, and its seat comes here.
+        if ("moved" in answer && answer.moved) return { ...answer, seat: signedInElsewhere(answer.record.id) };
+        return answer;
       } catch (e) {
         // A ban says until when and why (year 9999: for good), and whether it's his phone's.
         if (e instanceof BanError) throw ctx.error(403, { error: "banned", until: e.until, reason: e.reason, phone: e.phone });
+        if (e instanceof ElsewhereError) throw ctx.error(409, { error: "elsewhere" });
         throw ctx.error(statusFor(e), { error: (e as Error).message });
       }
     }),

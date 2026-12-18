@@ -285,7 +285,7 @@ describe("PocketBase", function () {
       await accounts.giveWelcomeGifts();
       await accounts.giveWelcomeGifts();
       const me = await user(p.id);
-      assert.deepStrictEqual([me.coins, me.diamonds, me.welcomeGift], [1_000, 100, true]);
+      assert.deepStrictEqual([me.coins, me.diamonds, me.welcomeGift], [500, 20, true]);
       assert.deepStrictEqual(me.stats, { games: 0, wins: 0, losses: 0 });
       assert.ok(Math.abs(Date.parse(me.createdAt.replace(" ", "T")) - Date.now()) < 60_000, me.createdAt);
       const info = await p.pb.collection("private_info").getOne(p.id);
@@ -361,16 +361,13 @@ describe("PocketBase", function () {
       assert.deepStrictEqual((await user(p.id)).wheel, { day: dayKey(), used: 1 });
     });
 
-    it("sells coin packs for diamonds, gives the store's free coins once a day", async () => {
+    it("sells coin packs for diamonds", async () => {
       const p = await player();
       await admin.collection("users").update(p.id, { coins: 0, diamonds: 60 });
       assert.deepStrictEqual(await accounts.buyCoins(p.idToken, 0), accounts.COIN_PACKS[0]);
       await assert.rejects(accounts.buyCoins(p.idToken, 0), /funds/);
       await assert.rejects(accounts.buyCoins(p.idToken, 9), /unknown/);
       assert.deepStrictEqual([(await user(p.id)).coins, (await user(p.id)).diamonds], [5000, 10]);
-      await accounts.freeCoins(p.idToken);
-      await assert.rejects(accounts.freeCoins(p.idToken), /not claimable/);
-      assert.strictEqual((await user(p.id)).coins, 5000 + accounts.FREE_COINS);
     });
 
     it("pays an achievement once its goal is reached, once only", async () => {
@@ -1367,6 +1364,26 @@ describe("PocketBase", function () {
       await b.pb.collection("reports").create({ target: a.id, reporter: b.id, reason: "other" });
       await refused(a.pb.collection("reports").getFullList());
       assert.strictEqual((await admin.collection("reports").getFullList({ filter: `reporter = "${a.id}" || reporter = "${b.id}"` })).length, 2);
+    });
+  });
+
+  describe("one phone per account", () => {
+    it("the last phone he signs in on has it: the other is refused, old apps are let in, its push token is its own", async () => {
+      const [p, q] = [await player(), await player()];
+      const open = (claim: boolean | undefined, phone: string) => accounts.exchangeToken(p.idToken, "1.0.38", phone, "en", claim);
+      assert.strictEqual(((await open(true, "phone-one111")) as { moved: boolean }).moved, false); // (his first phone)
+      assert.strictEqual(((await open(false, "phone-one111")) as { moved: boolean }).moved, false);
+      assert.strictEqual(((await open(true, "phone-two222")) as { moved: boolean }).moved, true); // signed in on another
+      await assert.rejects(open(false, "phone-one111"), accounts.ElsewhereError); // the first phone signs out
+      await open(undefined, "phone-one111"); // an old app (no claim): as before, and the account is back on it
+      await assert.rejects(open(false, "phone-two222"), accounts.ElsewhereError);
+      // A phone's token is the account's signed in on it last, and his only one; signing out takes it off.
+      await accounts.savePushToken(p.idToken, "token-of-phone-one");
+      await accounts.savePushToken(q.idToken, "token-of-phone-one");
+      await accounts.savePushToken(q.idToken, "token-of-phone-two");
+      assert.deepStrictEqual([(await user(p.id)).pushTokens, (await user(q.id)).pushTokens], [[], ["token-of-phone-two"]]);
+      await accounts.forgetPushToken(q.idToken, "token-of-phone-two");
+      assert.deepStrictEqual((await user(q.id)).pushTokens, []);
     });
   });
 

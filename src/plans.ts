@@ -271,12 +271,11 @@ export type AdSettings = {
   coinVideos: number; // coin videos a day
   saves: number; // Watch & Earn's missed days forgiven a month
   vipSaves: number; // for a VIP
-  noAds: number; // days a month taken without a video, when AdMob had none
   gap: number; // seconds between two full-screen ads (the app)
   freeGames: number; // a new player's first games without them (the app)
 };
 
-export const AD_SETTINGS: AdSettings = { coins: 100, coinVideos: 5, saves: 1, vipSaves: 2, noAds: 3, gap: 180, freeGames: 2 };
+export const AD_SETTINGS: AdSettings = { coins: 100, coinVideos: 5, saves: 1, vipSaves: 2, gap: 180, freeGames: 2 };
 
 const none = { coins: 0, diamonds: 0, avatar: 0, vipDays: 0, proDays: 0 };
 /** The usual 30 days: coins growing, diamonds every 5th day, more diamonds on 7, 14 and 21 (where his own avatars will
@@ -389,7 +388,7 @@ export function cleanSettings(v: any, saved: Partial<Settings> | null): Partial<
   });
   set("ads", (a) => ({
     coins: int(a?.coins, 0, 1_000_000), coinVideos: int(a?.coinVideos, 0, 50), saves: int(a?.saves, 0, 31),
-    vipSaves: int(a?.vipSaves, 0, 31), noAds: int(a?.noAds, 0, 31), gap: int(a?.gap, 0, 3600), freeGames: int(a?.freeGames, 0, 100),
+    vipSaves: int(a?.vipSaves, 0, 31), gap: int(a?.gap, 0, 3600), freeGames: int(a?.freeGames, 0, 100),
   }));
   set("watchEarn", (w) => {
     const days = (Array.isArray(w) ? w : []).slice(0, 30).map((g: any): WatchGift => ({

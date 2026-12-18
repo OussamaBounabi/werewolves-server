@@ -287,12 +287,23 @@ export const EXCHANGE_TOKEN_SECONDS = 60 * 60;
  * player has no account yet: { setup, verified } (verified false: an e-mail login waiting for its link to be tapped);
  * his app makes it with his username (POST /api/profile).
  */
-export async function exchangeToken(idToken: string, appVersion?: unknown, device?: unknown, lang?: unknown) {
+/** His account is open on another phone now (a later sign-in there): this phone signs out. */
+export class ElsewhereError extends Error {}
+
+/**
+ * [claim] (apps from 1.0.38): true when he just signed in on this phone, false when the app opens as before. One phone
+ * per account, the last he signed in on: an app opening on another phone is refused (ElsewhereError, it signs out),
+ * and a sign-in here moves the account ([moved]: the endpoint puts the other phone out and hands its seat over). Old
+ * apps send no claim and are let in as before.
+ */
+export async function exchangeToken(idToken: string, appVersion?: unknown, device?: unknown, lang?: unknown, claim?: unknown) {
   const user = await signedIn(idToken);
   const account = await ensurePlayer(user);
   const phone = typeof device === "string" && DEVICE.test(device) ? device : undefined;
   await checkBan(account, phone);
   if (!account) return { setup: true, verified: !unverified(user) };
+  const moved = phone !== undefined && typeof account.device === "string" && account.device !== "" && phone !== account.device;
+  if (moved && claim === false) throw new ElsewhereError("elsewhere");
   const client = await db();
   // The version of the app he opened, kept on his account: the owner sees who is still on an old one. And his
   // phone, for a ban of the phone, and every phone he has used (a ban of his phone bans them all).
@@ -310,7 +321,12 @@ export async function exchangeToken(idToken: string, appVersion?: unknown, devic
     method: "POST",
     body: { duration: EXCHANGE_TOKEN_SECONDS },
   });
-  return { token: String(token), expires: Number(getTokenPayload(token).exp) * 1000, record: record as RecordModel };
+  return {
+    token: String(token),
+    expires: Number(getTokenPayload(token).exp) * 1000,
+    record: record as RecordModel,
+    moved: moved && claim === true,
+  };
 }
 
 // ---- the admin app ----
@@ -886,15 +902,36 @@ export const proStaysLeft = (uid: string) => proAllowance(uid, "stays", PRO_STAY
 /** He chose to stay: false if he had no stay left this month. */
 export const useProStay = async (uid: string) => (await proAllowance(uid, "stays", PRO_STAYS, true)) > 0;
 
-/** His phone, for notifications: its token first in his list (his last 5 phones). */
+/**
+ * His phone, for notifications: his only one (one phone per account). A phone has one token whoever signs in on it,
+ * so the accounts signed in on it before lose it: their notifications stop coming to a phone they left.
+ */
 export async function savePushToken(idToken: string, token: string) {
   const { uid } = await signedIn(idToken);
-  await forPlayer(uid, async () => {
-    const users = (await db()).collection("users");
-    const u = await users.getOne(uid, { fields: "pushTokens" });
-    const old: string[] = Array.isArray(u.pushTokens) ? u.pushTokens : [];
-    await users.update(uid, { pushTokens: [token, ...old.filter((t) => t !== token)].slice(0, 5) });
-  });
+  const users = (await db()).collection("users");
+  await forPlayer(uid, () => users.update(uid, { pushTokens: [token] }));
+  await forgetPushTokenOf(token, uid);
+}
+
+/** He signs out of this phone: its notifications stop. */
+export async function forgetPushToken(idToken: string, token: string) {
+  await signedIn(idToken);
+  await forgetPushTokenOf(token);
+}
+
+/** That phone's token off every account but [keep]. */
+async function forgetPushTokenOf(token: string, keep?: string) {
+  const client = await db(), users = client.collection("users");
+  // (~ on a JSON field matches inside its text; the exact token is checked before anything changes)
+  const holders = await users.getFullList({ filter: client.filter("pushTokens ~ {:t}", { t: token }), fields: "id" });
+  for (const { id } of holders) {
+    if (id === keep) continue;
+    await forPlayer(id, async () => {
+      const u = await users.getOne(id, { fields: "pushTokens" });
+      const left = (Array.isArray(u.pushTokens) ? u.pushTokens : []).filter((t: string) => t !== token);
+      await users.update(id, { pushTokens: left });
+    });
+  }
 }
 
 const pushed = new Set<string>(); // messages already pushed (each once)
@@ -1268,7 +1305,6 @@ export const COIN_PACKS = [
   { coins: 12000, diamonds: 100 },
   { coins: 30000, diamonds: 220 },
 ];
-export const FREE_COINS = 50; // the store's gift, once a day
 
 /** A coin pack ([pack]: its place in COIN_PACKS) for its diamonds. */
 export async function buyCoins(idToken: string, pack: number) {
@@ -1285,22 +1321,6 @@ export async function buyCoins(idToken: string, pack: number) {
     ledger(batch, uid, p.coins, -p.diamonds, "pack");
     await batch.send();
     return p;
-  });
-}
-
-/** The store's free coins, once a day (users.storeGift: the day they were taken). */
-export async function freeCoins(idToken: string) {
-  if (!pb) throw new ClaimError("accounts disabled");
-  const { uid } = await signedIn(idToken);
-  return forPlayer(uid, async () => {
-    const client = await db();
-    const { storeGift } = await client.collection("users").getOne(uid, { fields: "storeGift" });
-    if (storeGift === dayKey()) throw new ClaimError("not claimable");
-    const batch = client.createBatch();
-    batch.collection("users").update(uid, { storeGift: dayKey(), "coins+": FREE_COINS });
-    ledger(batch, uid, FREE_COINS, 0, "free");
-    await batch.send();
-    return { coins: FREE_COINS };
   });
 }
 
